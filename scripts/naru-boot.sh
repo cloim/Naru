@@ -17,7 +17,7 @@ cleanup() {
   wait || true
   ip netns del naru-engine 2>/dev/null || true
   ip link del naru0 2>/dev/null || true
-  rm -f /run/naru/supervisor.pid /run/naru/port-relay /run/naru/agent-ready
+  rm -f /run/naru/supervisor.pid /run/naru/port-relay /run/naru/relay-key /run/naru/agent-ready
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
@@ -28,7 +28,10 @@ mount --make-rshared / 2>/dev/null || true
 # In NAT mode the engine gets its own network namespace, like a separate VM. wslrelay only watches
 # the WSL root namespace, so engine ports stay private until Naru opens them on Windows.
 # Addresses: 198.19.249.1 root side, .2 engine side, .254 host.docker.internal (served by naru-agent).
-rm -f /run/naru/port-relay /run/naru/agent-ready
+rm -f /run/naru/port-relay /run/naru/relay-key /run/naru/agent-ready
+# A new key every boot. The port relay and naru-agent's control port accept only connections that
+# send it, and only root in the distribution (the Naru server, through wsl.exe) can read it.
+(umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > /run/naru/relay-key)
 ip netns del naru-engine 2>/dev/null || true
 ip link del naru0 2>/dev/null || true
 if [ "$(wslinfo --networking-mode 2>/dev/null)" = 'nat' ]; then
@@ -82,8 +85,11 @@ if [ -e /run/netns/naru-engine ]; then
     sleep 0.1
     i=$((i + 1))
   done
-  # Port 29170 matches RELAY_PORT in crates/core/src/ports.rs. Only the Windows host reaches eth0 in NAT mode.
+  # Port 29170 matches RELAY_PORT in crates/core/src/ports.rs. It is meant for the Windows host; the
+  # engine namespace (containers) also routes to eth0 through naru0, so that path is closed here.
   relay_ip=$(ip -4 -o addr show eth0 | awk '{split($4, a, "/"); print a[1]}')
+  iptables -C INPUT -i naru0 -p tcp --dport 29170 -j DROP 2>/dev/null ||
+    iptables -I INPUT -i naru0 -p tcp --dport 29170 -j DROP
   (while :; do socat TCP-LISTEN:29170,bind="$relay_ip",fork,reuseaddr EXEC:/usr/local/bin/naru-port-relay,nofork || true; sleep 1; done) >> /var/log/naru/port-relay.log 2>&1 &
   relay_pid=$!
   echo "$relay_ip" > /run/naru/port-relay

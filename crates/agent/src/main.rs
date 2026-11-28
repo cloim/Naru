@@ -8,6 +8,7 @@
 //! - Reports the Windows folders running containers bind, and raises the inotify events of the changes
 //!   the Naru server sees there (fsnotify.rs).
 mod fsnotify;
+mod ldcache;
 
 use anyhow::{bail, Result};
 use regex::Regex;
@@ -304,18 +305,40 @@ async fn watch_ports() {
 
 // ---------- control channel ----------
 
-/// The Naru server opens one CONTROL connection, then one DATA connection per host request.
+const RELAY_KEY: &str = "/run/naru/relay-key";
+
+/// The key naru-boot wrote for this boot. Only the Naru server (through the relay) knows it; containers
+/// that reach this port, including --network host ones, do not.
+fn relay_key() -> Option<String> {
+    let key = std::fs::read_to_string(RELAY_KEY).ok()?.trim().to_string();
+    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+}
+
+/// Constant-time comparison, so the key cannot be guessed byte by byte from timing.
+fn key_matches(supplied: &str, expected: &str) -> bool {
+    let (a, b) = (supplied.as_bytes(), expected.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The Naru server opens one CONTROL connection, then one DATA connection per host request. Every
+/// first line carries the relay key after the verb.
 async fn on_control(stream: TcpStream) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut first = String::new();
-    reader.read_line(&mut first).await?;
+    // A first line longer than any valid command is not one.
+    (&mut reader).take(512).read_line(&mut first).await?;
     let words: Vec<&str> = first.split_whitespace().collect();
+    let Some(key) = relay_key() else { return Ok(()) };
+    if words.get(1).is_none_or(|supplied| !key_matches(supplied, &key)) {
+        return Ok(());
+    }
     match words.as_slice() {
-        ["CONTROL"] => {
+        [verb, _] if *verb == "CONTROL" => {
             let (tx, mut rx) = mpsc::unbounded_channel::<String>();
             let message = {
                 let mut shared = SHARED.lock().unwrap();
-                shared.controls.push(tx);
+                // One Naru server at a time: a new control channel replaces the previous one.
+                shared.controls = vec![tx];
                 format!("{}\n{}", targets_message(&shared.targets), roots_message(&shared.roots))
             };
             let (read, mut write) = reader.into_inner().into_split();
@@ -343,13 +366,13 @@ async fn on_control(stream: TcpStream) -> Result<()> {
             }
             writer.abort();
         }
-        ["DATA", id] => {
+        [verb, _, id] if *verb == "DATA" => {
             let waiter = SHARED.lock().unwrap().pending.remove(*id);
             if let Some(waiter) = waiter {
                 let _ = waiter.send(Some(reader.into_inner()));
             }
         }
-        ["UDP", target] => {
+        [verb, _, target] if *verb == "UDP" => {
             static VALID_TARGET: LazyLock<Regex> =
                 LazyLock::new(|| Regex::new(r"^(?:127\.0\.0\.1|\[::1\]|198\.19\.249\.2):(\d{1,5})$").unwrap());
             let ok = VALID_TARGET
@@ -574,8 +597,21 @@ where
     }
 }
 
+fn main() -> Result<()> {
+    // naru-gpu's createContainer hook; it runs before any thread starts, since it forks.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("gpu-ldcache") {
+        let Some(root) = argv.get(2).filter(|_| argv.len() == 3) else { bail!("usage: naru-agent gpu-ldcache <rootfs>") };
+        std::process::exit(ldcache::run(root));
+    }
+    if argv.len() > 1 {
+        bail!("unknown command: {}", argv[1]);
+    }
+    serve()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn serve() -> Result<()> {
     let control = TcpListener::bind(("127.0.0.1", CONTROL_PORT)).await?;
     let host = TcpListener::bind(("0.0.0.0", HOST_PORT)).await?;
     let dns_stream = TcpListener::bind((HOST_IP, 53)).await?;

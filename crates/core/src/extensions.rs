@@ -310,13 +310,25 @@ struct Isolated {
 #[derive(Clone)]
 struct ExtensionId(String);
 
-async fn isolate(State(s): State<Isolated>, mut req: Request, next: Next) -> Response {
+async fn isolate(
+    State(s): State<Isolated>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if crate::ports::is_relayed(peer) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
     let pattern = Regex::new(&format!(r"^([a-f0-9]{{24}})\.localhost:{}$", s.port + 1)).unwrap();
     let origin_ok = req.headers().get(header::ORIGIN).is_none_or(|o| o.to_str().ok() == Some(&format!("http://{host}")));
     let Some(id) = pattern.captures(&host).map(|m| m[1].to_string()).filter(|_| origin_ok) else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    // An origin exists only for an installed extension.
+    if !tokio::fs::try_exists(directory().join(&id).join("extension.json")).await.unwrap_or(false) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     req.extensions_mut().insert(ExtensionId(id));
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
@@ -338,15 +350,33 @@ async fn sdk() -> Response {
     }
 }
 
+/// The file a UI request names, only if it lies inside the extension's `ui` folder. Every part of the
+/// decoded path must be a plain name: a root, drive, UNC or device prefix would make `join` drop `base`.
+fn ui_file(base: &Path, decoded: &str) -> Option<PathBuf> {
+    if decoded.is_empty() || decoded.len() > 1024 || decoded.contains(['\0', ':']) {
+        return None;
+    }
+    let relative = Path::new(decoded);
+    let mut parts = relative.components().peekable();
+    parts.peek()?;
+    if !parts.all(|part| matches!(part, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let file = base.join(relative);
+    // The UI tree holds no symlinks (checked at install); the resolved path must still stay inside it.
+    let (canonical_base, canonical) = (std::fs::canonicalize(base).ok()?, std::fs::canonicalize(&file).ok()?);
+    (canonical.starts_with(&canonical_base) && canonical.is_file()).then_some(canonical)
+}
+
 async fn asset(axum::Extension(ExtensionId(id)): axum::Extension<ExtensionId>, req: Request) -> Response {
     let base = directory().join(&id).join("ui");
     let requested = req.uri().path().trim_start_matches('/');
     let requested = if requested.is_empty() { "index.html" } else { requested };
     let decoded = percent_encoding::percent_decode_str(requested).decode_utf8_lossy().into_owned();
-    if decoded.split(['/', '\\']).any(|s| s == "..") || decoded.contains(':') {
+    if decoded.split(['/', '\\']).any(|s| s == "..") {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let file = base.join(&decoded);
+    let Some(file) = ui_file(&base, &decoded) else { return StatusCode::NOT_FOUND.into_response() };
     let Ok(bytes) = tokio::fs::read(&file).await else { return StatusCode::NOT_FOUND.into_response() };
     if decoded.ends_with(".html") {
         let html = String::from_utf8_lossy(&bytes);
@@ -612,6 +642,41 @@ pub async fn serve_isolated(port: u16) -> Result<()> {
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port + 1)).await?;
     println!("Extension isolation http://127.0.0.1:{}", port + 1);
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_files_stay_inside_the_ui_folder() {
+        let base = std::env::temp_dir().join(format!("naru-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("ui").join("assets")).unwrap();
+        std::fs::write(base.join("ui").join("index.html"), "<html></html>").unwrap();
+        std::fs::write(base.join("ui").join("assets").join("app.js"), "").unwrap();
+        std::fs::write(base.join("secret.txt"), "secret").unwrap();
+        let ui = base.join("ui");
+        assert!(ui_file(&ui, "index.html").is_some());
+        assert!(ui_file(&ui, "assets/app.js").is_some());
+        assert!(ui_file(&ui, "assets\\app.js").is_some());
+        for bad in [
+            "",
+            "../secret.txt",
+            "assets/../../secret.txt",
+            "/Windows/win.ini",
+            "\\Windows\\win.ini",
+            "\\\\127.0.0.1\\C$\\Windows\\win.ini",
+            "\\\\?\\GLOBALROOT\\SystemRoot\\win.ini",
+            "C:\\Windows\\win.ini",
+            "C:secret.txt",
+            "./index.html/../../secret.txt",
+            "missing.html",
+            "assets",
+        ] {
+            assert!(ui_file(&ui, bad).is_none(), "{bad:?} must be refused");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

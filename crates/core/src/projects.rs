@@ -73,6 +73,45 @@ pub fn label<'a>(container: &'a Value, key: &str) -> Option<&'a str> {
     container["Labels"][key].as_str()
 }
 
+/// The labels naming the files Naru hands to Compose.
+const PATH_LABELS: [&str; 3] = [LABEL_WORKING_DIR, LABEL_CONFIG_FILES, LABEL_ENV_FILES];
+
+/// Whether a container's Compose path labels were set when it was created (by Compose or the user)
+/// rather than inherited from its image: an image's LABELs are copied to every container run from it,
+/// so an image author could otherwise choose the files Naru runs Compose with. Compose always writes
+/// its own values, which replace the image's.
+fn labels_set_at_create(container: &Value, images: &Value) -> bool {
+    let image_id = container["ImageID"].as_str().unwrap_or_default();
+    let Some(image) = images.as_array().into_iter().flatten().find(|i| !image_id.is_empty() && i["Id"].as_str() == Some(image_id)) else {
+        // Without the image, where the labels came from cannot be told.
+        return false;
+    };
+    PATH_LABELS.iter().all(|key| match (label(container, key), image["Labels"][*key].as_str()) {
+        (Some(value), Some(inherited)) => value != inherited,
+        _ => true,
+    })
+}
+
+/// A path Naru may give Compose or check for existence. For the local engine: an absolute local Windows
+/// path (a drive path, or a rooted POSIX path), never a UNC or device path, which would make Naru open
+/// a network share. For a remote engine: an absolute POSIX path.
+pub fn trusted_path(path: &str, remote: bool) -> bool {
+    if path.is_empty() || path.len() > 4096 || path.contains(['\0', '\r', '\n']) || path.split(['/', '\\']).any(|p| p == "..") {
+        return false;
+    }
+    if remote {
+        return path.starts_with('/');
+    }
+    let b = path.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') && !path[2..].contains(':');
+    let rooted = b[0] == b'/' && !matches!(b.get(1), Some(b'/' | b'\\')) && !path.contains(':');
+    drive || rooted
+}
+
+fn trusted_known(k: &Known, remote: bool) -> bool {
+    trusted_path(&k.working_dir, remote) && k.config_files.iter().chain(&k.env_files).all(|f| trusted_path(f, remote))
+}
+
 pub async fn list_projects(containers: &Value) -> Result<Vec<Project>> {
     let Scope {
         registry,
@@ -97,6 +136,8 @@ pub async fn list_projects(containers: &Value) -> Result<Vec<Project>> {
             );
         }
     }
+    let remote = remote_target();
+    let mut sightings = vec![];
     for c in containers.as_array().into_iter().flatten() {
         let Some(name) = label(c, LABEL_PROJECT) else {
             continue;
@@ -107,35 +148,49 @@ pub async fn list_projects(containers: &Value) -> Result<Vec<Project>> {
         let Some(working_dir) = label(c, LABEL_WORKING_DIR) else {
             continue;
         };
-        known.insert(
-            name.to_string(),
-            Known {
-                working_dir: working_dir.to_string(),
-                config_files: split(label(c, LABEL_CONFIG_FILES)),
-                env_files: split(label(c, LABEL_ENV_FILES)),
-                managed: false,
-            },
-        );
+        let seen = Known {
+            working_dir: working_dir.to_string(),
+            config_files: split(label(c, LABEL_CONFIG_FILES)),
+            env_files: split(label(c, LABEL_ENV_FILES)),
+            managed: false,
+        };
+        if known.get(name) != Some(&seen) && trusted_known(&seen, remote) {
+            sightings.push((name.to_string(), seen, c));
+        }
+    }
+    // Only new or changed sightings need the image list, so steady polls cost nothing extra.
+    if !sightings.is_empty() {
+        if let Ok(images) = engine::list("images").await {
+            for (name, seen, c) in sightings {
+                if labels_set_at_create(c, &images) {
+                    known.insert(name, seen);
+                }
+            }
+        }
     }
     if known != before {
         atomic_json(&registry, &known).await?;
     }
-    let remote_files: Vec<String> = if remote_target() {
-        known.values().filter(|k| !k.managed).flat_map(|k| k.config_files.clone()).collect()
+    // Records saved before paths were checked stay listed, but their files are never opened.
+    let usable = |k: &Known| k.managed || trusted_known(k, remote);
+    let remote_files: Vec<String> = if remote {
+        known.values().filter(|k| !k.managed && usable(k)).flat_map(|k| k.config_files.clone()).collect()
     } else {
         vec![]
     };
     let on_remote = remote_files_exist(remote_files).await;
     let mut projects = vec![];
     for (name, k) in known {
-        let mut found = !k.config_files.is_empty();
-        for file in &k.config_files {
-            let exists = if remote_target() && !k.managed {
-                on_remote.get(file).copied().unwrap_or(false)
-            } else {
-                Path::new(file).exists()
-            };
-            found &= exists;
+        let mut found = !k.config_files.is_empty() && usable(&k);
+        if found {
+            for file in &k.config_files {
+                let exists = if remote && !k.managed {
+                    on_remote.get(file).copied().unwrap_or(false)
+                } else {
+                    Path::new(file).exists()
+                };
+                found &= exists;
+            }
         }
         projects.push(Project {
             name,
@@ -281,7 +336,16 @@ async fn remote_files_exist(files: Vec<String>) -> HashMap<String, bool> {
     known
 }
 
+/// Compose files Naru did not save itself are opened only at checked paths.
+fn require_trusted(project: &Project) -> Result<()> {
+    if !project.known.managed && !trusted_known(&project.known, remote_target()) {
+        bail!("프로젝트의 Compose 파일 경로를 사용할 수 없습니다. 원격 공유나 장치 경로는 지원하지 않습니다.");
+    }
+    Ok(())
+}
+
 pub async fn read_project_files(project: &Project) -> Result<Value> {
+    require_trusted(project)?;
     let mut out = vec![];
     for file in &project.known.config_files {
         if remote_target() && !project.known.managed {
@@ -443,6 +507,7 @@ pub async fn update_service(
     input: &Value,
     log: &Log,
 ) -> Result<()> {
+    require_trusted(project)?;
     let mut selected = None;
     for file in project.known.config_files.iter().rev() {
         let source = read_compose_file(project, file).await?;
@@ -523,6 +588,7 @@ fn compose_args(
 
 /// Runs Windows Compose against Naru's pipe; the pipe maps Windows bind paths for the engine.
 pub async fn compose(project: &Project, extra: &[String], log: &Log) -> Result<String> {
+    require_trusted(project)?;
     let opts = Opts::timeout(30 * 60).log(log);
     if remote_target() {
         let working_dir = if project.known.managed {
@@ -569,6 +635,45 @@ pub async fn compose(project: &Project, extra: &[String], log: &Log) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_paths_must_be_local_or_remote_absolute() {
+        for ok in ["C:\\work\\app", "d:/work/app/compose.yaml", "/home/me/app"] {
+            assert!(trusted_path(ok, false), "{ok}");
+        }
+        for bad in [
+            "\\\\127.0.0.1\\C$\\poc\\compose.yaml",
+            "//server/share/compose.yaml",
+            "\\\\?\\GLOBALROOT\\x",
+            "\\\\.\\pipe\\x",
+            "/\\server\\share",
+            "\\poc\\compose.yaml",
+            "poc\\compose.yaml",
+            "C:poc",
+            "C:\\poc\\compose.yaml:stream",
+            "C:\\poc\\..\\..\\x",
+            "",
+        ] {
+            assert!(!trusted_path(bad, false), "{bad}");
+        }
+        assert!(trusted_path("/srv/app/compose.yaml", true));
+        assert!(!trusted_path("C:\\app", true));
+        assert!(!trusted_path("/srv/../etc", true));
+    }
+
+    #[test]
+    fn compose_labels_inherited_from_the_image_are_not_trusted() {
+        let images = json!([
+            { "Id": "sha256:evil", "Labels": { LABEL_WORKING_DIR: "C:\\poc", LABEL_CONFIG_FILES: "C:\\poc\\compose.yaml" } },
+            { "Id": "sha256:plain", "Labels": null },
+        ]);
+        let container = |image: &str, dir: &str| json!({ "ImageID": image, "Labels": { LABEL_PROJECT: "p", LABEL_WORKING_DIR: dir, LABEL_CONFIG_FILES: format!("{dir}\\compose.yaml") } });
+        assert!(!labels_set_at_create(&container("sha256:evil", "C:\\poc"), &images));
+        // Compose replaced the image's values with its own.
+        assert!(labels_set_at_create(&container("sha256:evil", "C:\\work"), &images));
+        assert!(labels_set_at_create(&container("sha256:plain", "C:\\work"), &images));
+        assert!(!labels_set_at_create(&container("sha256:gone", "C:\\work"), &images));
+    }
 
     #[test]
     fn compose_service_settings_are_replaced_without_touching_other_services() {

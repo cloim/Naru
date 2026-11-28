@@ -248,16 +248,19 @@ pub fn start_compat_bridge() {
 
 pub struct KubernetesBridge {
     task: tokio::task::JoinHandle<()>,
+    port: u16,
 }
 
 impl KubernetesBridge {
     pub fn stop(self) {
         self.task.abort();
+        crate::ports::release_port(self.port);
     }
 }
 
 /// The Kubernetes API on 127.0.0.1:port. The relay is a plain TCP hop; the fallback spawns wsl.exe per connection.
 pub fn start_kubernetes_bridge(port: u16) -> KubernetesBridge {
+    crate::ports::reserve_port(port);
     let task = tokio::spawn(async move {
         let listener = match TcpListener::bind(("127.0.0.1", port)).await {
             Ok(l) => l,
@@ -294,5 +297,5 @@ pub fn start_kubernetes_bridge(port: u16) -> KubernetesBridge {
             });
         }
     });
-    KubernetesBridge { task }
+    KubernetesBridge { task, port }
 }

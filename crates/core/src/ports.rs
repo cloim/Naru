@@ -3,7 +3,7 @@
 use crate::runner::{distro_running, wsl_sh, Opts};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -44,12 +44,40 @@ struct Forward {
 #[derive(Default)]
 struct State {
     relay: Option<IpAddr>,
+    /// naru-boot makes a new key on every boot (/run/naru/relay-key); the relay and the agent refuse
+    /// connections without it, so a container that reaches them cannot use them.
+    key: String,
     control: Option<mpsc::UnboundedSender<String>>,
     targets: Vec<Value>,
     forwards: HashMap<(u16, Proto), Forward>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+
+/// Naru's own Windows ports (API, extension origin, Kubernetes bridge). host.docker.internal never
+/// reaches them: a relayed container connection would look like a local one to them.
+static RESERVED: LazyLock<Mutex<HashSet<u16>>> = LazyLock::new(Default::default);
+/// Local addresses of the connections host.docker.internal opened on Windows loopback, so Naru's
+/// servers can refuse them even if a reserved port was missed.
+static RELAYED: LazyLock<Mutex<HashSet<SocketAddr>>> = LazyLock::new(Default::default);
+
+pub fn reserve_port(port: u16) {
+    RESERVED.lock().unwrap().insert(port);
+}
+
+pub fn release_port(port: u16) {
+    RESERVED.lock().unwrap().remove(&port);
+}
+
+/// Whether `peer` is a host.docker.internal connection relayed from a container.
+pub fn is_relayed(peer: SocketAddr) -> bool {
+    RELAYED.lock().unwrap().contains(&canonical(peer))
+}
+
+/// An IPv4-mapped IPv6 peer is the same connection as its IPv4 address.
+fn canonical(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
 
 /// The agent's list decides which Windows ports open; anything malformed is dropped.
 pub fn valid_targets(items: &Value) -> Vec<(u16, Proto, String)> {
@@ -72,11 +100,44 @@ pub fn valid_targets(items: &Value) -> Vec<(u16, Proto, String)> {
 }
 
 async fn relay_socket(target: &str) -> Option<TcpStream> {
-    let host = STATE.lock().unwrap().relay?;
+    let (host, key) = {
+        let state = STATE.lock().unwrap();
+        (state.relay?, state.key.clone())
+    };
     let mut socket = TcpStream::connect((host, RELAY_PORT)).await.ok()?;
     socket.set_nodelay(true).ok();
-    socket.write_all(format!("{target}\n").as_bytes()).await.ok()?;
+    socket.write_all(relay_line(&key, target).as_bytes()).await.ok()?;
     Some(socket)
+}
+
+// Without a key the engine was booted by an earlier Naru, whose relay and agent take none; that lasts
+// until the engine restarts with this version's scripts.
+
+/// The relay's first line: `<key> <target>`.
+fn relay_line(key: &str, target: &str) -> String {
+    if key.is_empty() { format!("{target}\n") } else { format!("{key} {target}\n") }
+}
+
+/// The agent's first line: the verb, the key, then the verb's argument.
+fn agent_line(key: &str, command: &str) -> String {
+    match (key.is_empty(), command.split_once(' ')) {
+        (true, _) => format!("{command}\n"),
+        (false, Some((verb, rest))) => format!("{verb} {key} {rest}\n"),
+        (false, None) => format!("{command} {key}\n"),
+    }
+}
+
+/// An agent connection through the relay; `command` is CONTROL, DATA <id> or UDP <target>.
+async fn agent_socket(command: &str) -> Option<TcpStream> {
+    let key = STATE.lock().unwrap().key.clone();
+    let mut socket = relay_socket(&AGENT_PORT.to_string()).await?;
+    socket.write_all(agent_line(&key, command).as_bytes()).await.ok()?;
+    Some(socket)
+}
+
+/// A relay key from naru-boot: 64 hex characters.
+fn valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 async fn join(mut a: TcpStream, mut b: TcpStream) {
@@ -121,8 +182,8 @@ fn open_udp_loop(socket: Arc<UdpSocket>, target: String) -> JoinHandle<()> {
             let target_clone = target.clone();
             let sessions_cleanup = sessions.clone();
             tokio::spawn(async move {
-                if let Some(mut upstream) = relay_socket(&AGENT_PORT.to_string()).await {
-                    if upstream.write_all(format!("UDP {target_clone}\n").as_bytes()).await.is_ok() {
+                if let Some(upstream) = agent_socket(&format!("UDP {target_clone}")).await {
+                    {
                         let (mut tcp_read, mut tcp_write) = upstream.into_split();
                         let send_task = tokio::spawn(async move {
                             while let Ok(Some(pkt)) = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await {
@@ -224,6 +285,7 @@ pub fn send_control(message: String) -> bool {
 
 fn close_all(state: &mut State) {
     state.relay = None;
+    state.key.clear();
     state.targets.clear();
     for key in state.forwards.keys().copied().collect::<Vec<_>>() {
         close(state, key);
@@ -254,12 +316,19 @@ fn apply(state: &mut State) {
 
 /// host.docker.internal: the agent holds a container connection until Windows localhost answers.
 async fn open_host(id: String, port: u16) {
-    for host in ["127.0.0.1", "::1"] {
+    // Naru's own ports answer as closed: reaching them from a container would bypass their local-only checks.
+    let reserved = RESERVED.lock().unwrap().contains(&port);
+    for host in ["127.0.0.1", "::1"].into_iter().filter(|_| !reserved) {
         if let Ok(local) = TcpStream::connect((host, port)).await {
-            if let Some(mut upstream) = relay_socket(&AGENT_PORT.to_string()).await {
-                if upstream.write_all(format!("DATA {id}\n").as_bytes()).await.is_ok() {
-                    join(local, upstream).await;
-                }
+            let source = local.local_addr().ok().map(canonical);
+            if let Some(source) = source {
+                RELAYED.lock().unwrap().insert(source);
+            }
+            if let Some(upstream) = agent_socket(&format!("DATA {id}")).await {
+                join(local, upstream).await;
+            }
+            if let Some(source) = source {
+                RELAYED.lock().unwrap().remove(&source);
             }
             return;
         }
@@ -300,14 +369,19 @@ async fn connect() -> anyhow::Result<()> {
         close_all(&mut STATE.lock().unwrap());
         return Ok(());
     }
-    let host = wsl_sh("cat /run/naru/port-relay 2>/dev/null || true", Opts::default()).await?;
-    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
+    let found = wsl_sh("cat /run/naru/port-relay 2>/dev/null; echo; cat /run/naru/relay-key 2>/dev/null || true", Opts::default()).await?;
+    let mut lines = found.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(Ok(ip)) = lines.next().map(str::parse::<std::net::Ipv4Addr>) else {
         close_all(&mut STATE.lock().unwrap());
         return Ok(());
     };
-    STATE.lock().unwrap().relay = Some(IpAddr::V4(ip));
-    let Some(mut socket) = relay_socket(&AGENT_PORT.to_string()).await else { return Ok(()) };
-    socket.write_all(b"CONTROL\n").await?;
+    let key = lines.next().filter(|k| valid_key(k)).unwrap_or_default();
+    {
+        let mut state = STATE.lock().unwrap();
+        state.relay = Some(IpAddr::V4(ip));
+        state.key = key.to_string();
+    }
+    let Some(socket) = agent_socket("CONTROL").await else { return Ok(()) };
     let (reader, mut writer) = socket.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     STATE.lock().unwrap().control = Some(tx);
@@ -364,7 +438,13 @@ pub fn port_forwarding_status() -> Value {
         .map(|((port, proto), f)| json!({ "port": port, "proto": proto.as_str(), "target": f.target, "error": f.error }))
         .collect();
     ports.sort_by_key(|p| (p["port"].as_u64(), p["proto"].as_str().unwrap_or_default().to_string()));
-    json!({ "relay": state.relay.map(|ip| ip.to_string()), "agent": state.control.is_some(), "ports": ports })
+    json!({
+        "relay": state.relay.map(|ip| ip.to_string()),
+        "agent": state.control.is_some(),
+        // An engine booted by an earlier Naru, whose relay takes no key: restarting the engine secures it.
+        "legacyRelay": state.relay.is_some() && state.key.is_empty(),
+        "ports": ports,
+    })
 }
 
 #[cfg(test)]
@@ -406,5 +486,31 @@ mod tests {
             ]
         );
         assert!(valid_targets(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn first_lines_carry_the_key() {
+        let k = "ab".repeat(32);
+        assert_eq!(relay_line(&k, "127.0.0.1:5432"), format!("{k} 127.0.0.1:5432\n"));
+        assert_eq!(relay_line("", "29171"), "29171\n");
+        assert_eq!(agent_line(&k, "CONTROL"), format!("CONTROL {k}\n"));
+        assert_eq!(agent_line(&k, "DATA 0123"), format!("DATA {k} 0123\n"));
+        assert_eq!(agent_line(&k, "UDP 127.0.0.1:53"), format!("UDP {k} 127.0.0.1:53\n"));
+        assert_eq!(agent_line("", "DATA 0123"), "DATA 0123\n");
+    }
+
+    #[test]
+    fn relay_keys_and_relayed_peers() {
+        assert!(valid_key(&"a1".repeat(32)));
+        assert!(!valid_key(""));
+        assert!(!valid_key(&"g".repeat(64)));
+        assert!(!valid_key(&"a".repeat(63)));
+        let peer: SocketAddr = "127.0.0.1:50123".parse().unwrap();
+        RELAYED.lock().unwrap().insert(canonical(peer));
+        assert!(is_relayed(peer));
+        assert!(is_relayed("[::ffff:127.0.0.1]:50123".parse().unwrap()));
+        assert!(!is_relayed("127.0.0.1:50124".parse().unwrap()));
+        RELAYED.lock().unwrap().remove(&canonical(peer));
+        assert!(!is_relayed(peer));
     }
 }

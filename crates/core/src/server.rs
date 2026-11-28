@@ -83,6 +83,10 @@ fn forbidden(message: &str) -> Response {
 }
 
 async fn security(State(app): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
+    // A container's host.docker.internal connection arrives from loopback too; it is never a local client.
+    if crate::ports::is_relayed(peer) {
+        return forbidden("컨테이너에서 Naru API에 접근할 수 없습니다.");
+    }
     let headers = req.headers();
     if access(&access_request(headers, Some(peer)), app.port, app.remote.read().unwrap().as_ref()).is_none() {
         return forbidden("허용되지 않은 Host 또는 출처입니다.");
@@ -1028,6 +1032,9 @@ pub async fn run(port: u16) -> Result<()> {
         cache: Mutex::new(HashMap::new()),
         completed_jobs: Mutex::new(String::new()),
     });
+    // The API and the extension origin are never reachable through host.docker.internal.
+    crate::ports::reserve_port(port);
+    crate::ports::reserve_port(port + 1);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let remote = app.remote.read().unwrap().as_ref().map(|r| format!(" | https://{}", r.host)).unwrap_or_default();
     println!("Naru http://127.0.0.1:{port} | {}{remote}", data().display());
