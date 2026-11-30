@@ -149,6 +149,21 @@ fn validate_vhdx_path(path: &Path) -> Result<()> {
         if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
             bail!("유효한 VHDX 파일이 아닙니다.");
         }
+        // Verify that both the `wsl` directory and `ext4.vhdx` are owned by the current user, Administrators, or SYSTEM.
+        if let Some(parent) = path.parent() {
+            crate::security::winacl::verify_path_owner_is_trusted(parent)?;
+        }
+        crate::security::winacl::verify_path_owner_is_trusted(path)?;
+        #[cfg(not(test))]
+        {
+            let expected = data().join("wsl").join("ext4.vhdx");
+            let same = expected
+                .to_str()
+                .is_some_and(|e| e.eq_ignore_ascii_case(raw));
+            if !same {
+                bail!("현재 Naru 데이터 폴더의 VHDX 파일만 압축할 수 있습니다.");
+            }
+        }
     }
     Ok(())
 }
@@ -167,7 +182,7 @@ mod elevated_ipc {
         ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY,
         ATTACH_VIRTUAL_DISK_PARAMETERS, ATTACH_VIRTUAL_DISK_VERSION_1, COMPACT_VIRTUAL_DISK_FLAG_NONE,
         COMPACT_VIRTUAL_DISK_PARAMETERS, COMPACT_VIRTUAL_DISK_VERSION_1, DETACH_VIRTUAL_DISK_FLAG_NONE,
-        OPEN_VIRTUAL_DISK_FLAG_NONE, OPEN_VIRTUAL_DISK_PARAMETERS, OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT,
+        OPEN_VIRTUAL_DISK_FLAG_NO_PARENTS, OPEN_VIRTUAL_DISK_PARAMETERS, OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT,
         OPEN_VIRTUAL_DISK_VERSION_1, VIRTUAL_DISK_ACCESS_ATTACH_RO, VIRTUAL_DISK_ACCESS_GET_INFO,
         VIRTUAL_DISK_ACCESS_METAOPS, VIRTUAL_STORAGE_TYPE, VIRTUAL_STORAGE_TYPE_DEVICE_VHDX,
         VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
@@ -315,7 +330,7 @@ mod elevated_ipc {
                 &storage_type,
                 w_path.as_ptr(),
                 VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO | VIRTUAL_DISK_ACCESS_METAOPS,
-                OPEN_VIRTUAL_DISK_FLAG_NONE,
+                OPEN_VIRTUAL_DISK_FLAG_NO_PARENTS,
                 &open_params,
                 &mut handle,
             )
@@ -366,12 +381,27 @@ mod elevated_ipc {
         go_timeout: Duration,
         compact_fn: impl FnOnce(&Path) -> Result<()> + Send + 'static,
     ) -> i32 {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
+
         if !valid_pipe_name(pipe_name) {
             return 1;
         }
-        let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(pipe_name) else {
+        // Connect with SECURITY_ANONYMOUS so a squatting pipe server can never impersonate the elevated token.
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+            .open(pipe_name)
+        else {
             return 1;
         };
+        // Verify that the pipe server process belongs to the current user, Administrators, or SYSTEM.
+        if crate::security::winacl::verify_pipe_server_is_trusted(file.as_raw_handle() as _).is_err() {
+            return 1;
+        }
         let Ok(mut writer) = file.try_clone() else {
             return 1;
         };
@@ -381,7 +411,7 @@ mod elevated_ipc {
 
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(file);
+            let mut reader = BufReader::new(file.take(4096));
             let mut line = String::new();
             let res = reader.read_line(&mut line).map(|n| if n == 0 { None } else { Some(line) });
             let _ = tx.send(res);

@@ -208,22 +208,57 @@ where
 
 /// Serves a Docker pipe to the engine. Returns an error when another program already owns the pipe.
 #[cfg(windows)]
-pub async fn serve_pipe(pipe: &'static str) -> Result<()> {
+fn create_pipe_instance(sddl: &str, pipe: &str, first: bool) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use crate::security::winacl::SecurityDescriptor;
     use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+    let sd = SecurityDescriptor::from_sddl(sddl)?;
+    let mut o = ServerOptions::new();
+    o.pipe_mode(PipeMode::Message);
+    if first {
+        o.first_pipe_instance(true);
+    }
+    let mut sa = sd.security_attributes();
+    let server = unsafe {
+        o.create_with_security_attributes_raw(
+            pipe,
+            (&mut sa as *mut windows_sys::Win32::Security::SECURITY_ATTRIBUTES).cast(),
+        )?
+    };
+    Ok(server)
+}
+
+#[cfg(windows)]
+pub async fn serve_pipe(pipe: &'static str) -> Result<()> {
+    let sid = crate::security::winacl::current_user_sid()?;
+    let sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;BA)(A;;GA;;;SY)");
     // Message mode like dockerd's own pipe: the Docker CLI signals end of stdin (exec -i) with a
     // zero-length message, which only a message-mode pipe delivers.
-    let options = || {
-        let mut o = ServerOptions::new();
-        o.pipe_mode(PipeMode::Message);
-        o
-    };
-    let mut server = options().first_pipe_instance(true).create(pipe)?;
+    let mut server = create_pipe_instance(&sddl, pipe, true)?;
     loop {
         server.connect().await?;
         let client = server;
-        server = options().create(pipe)?;
+        server = create_pipe_instance(&sddl, pipe, false)?;
         tokio::spawn(serve_engine(client));
     }
+}
+
+/// Verifies on Windows that `\\.\pipe\naru_engine` is hosted by a process owned by the current user,
+/// Administrators, or SYSTEM, connecting with SECURITY_ANONYMOUS so a squatter cannot impersonate us.
+pub fn verify_naru_pipe_owner() -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+            .open(NARU_PIPE)
+            .map_err(|e| anyhow::anyhow!("Naru Docker 파이프({NARU_PIPE})에 연결할 수 없습니다: {e}"))?;
+        crate::security::winacl::verify_pipe_server_is_trusted(file.as_raw_handle() as _)?;
+    }
+    Ok(())
 }
 
 pub fn start_docker_bridge() {
