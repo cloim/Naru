@@ -31,7 +31,6 @@
       "../scripts/naru-detached.ps1": "scripts/naru-detached.ps1",
       "../scripts/naru-virtualization.ps1": "scripts/naru-virtualization.ps1",
       "../scripts/naru-install-wsl.ps1": "scripts/naru-install-wsl.ps1",
-      "../scripts/naru-elevate.ps1": "scripts/naru-elevate.ps1",
       "../scripts/naru-user-path.ps1": "scripts/naru-user-path.ps1",
       "../scripts/naru-agent": "scripts/naru-agent"
     },

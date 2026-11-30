@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn every_powershell_script_exists() {
-        for name in ["naru-detached.ps1", "naru-virtualization.ps1", "naru-install-wsl.ps1", "naru-elevate.ps1", "naru-user-path.ps1"] {
+        for name in ["naru-detached.ps1", "naru-virtualization.ps1", "naru-install-wsl.ps1", "naru-user-path.ps1"] {
             script(name).unwrap();
         }
     }

@@ -77,6 +77,166 @@ pub fn token_matches(supplied: &str, expected: &str) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+#[cfg(windows)]
+pub mod winacl {
+    use anyhow::{anyhow, bail, Result};
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, MoveFileExW, WriteFile, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
+        FILE_SHARE_NONE, MOVEFILE_REPLACE_EXISTING,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+        s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Returns the string SID of the current process's user account (e.g. `S-1-5-21-...`).
+    pub fn current_user_sid() -> Result<String> {
+        unsafe {
+            let mut token: HANDLE = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                bail!("OpenProcessToken failed: {}", GetLastError());
+            }
+            let mut needed = 0u32;
+            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+            if needed == 0 {
+                let err = GetLastError();
+                CloseHandle(token);
+                bail!("GetTokenInformation size failed: {err}");
+            }
+            let mut buf = vec![0u8; needed as usize];
+            if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), needed, &mut needed) == 0 {
+                let err = GetLastError();
+                CloseHandle(token);
+                bail!("GetTokenInformation failed: {err}");
+            }
+            CloseHandle(token);
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_ptr: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) == 0 {
+                bail!("ConvertSidToStringSidW failed: {}", GetLastError());
+            }
+            let mut len = 0usize;
+            while *sid_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+            LocalFree(sid_ptr.cast());
+            Ok(sid)
+        }
+    }
+
+    /// RAII wrapper around a Win32 SECURITY_DESCRIPTOR allocated from SDDL.
+    pub struct SecurityDescriptor {
+        ptr: PSECURITY_DESCRIPTOR,
+    }
+
+    impl SecurityDescriptor {
+        pub fn from_sddl(sddl: &str) -> Result<Self> {
+            let w = wide(sddl);
+            let mut ptr: PSECURITY_DESCRIPTOR = null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut ptr,
+                    null_mut(),
+                )
+            };
+            if ok == 0 || ptr.is_null() {
+                bail!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}", unsafe {
+                    GetLastError()
+                });
+            }
+            Ok(Self { ptr })
+        }
+
+        pub fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.ptr,
+                bInheritHandle: 0,
+            }
+        }
+    }
+
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { LocalFree(self.ptr) };
+            }
+        }
+    }
+
+    /// Atomically writes a file whose protected DACL grants access only to the current user SID.
+    /// The file is created with that DACL from the start so there is no window of inherited permissions.
+    pub fn write_owner_only_file(path: &Path, content: &[u8]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let sid = current_user_sid()?;
+        // Protected DACL (P): disables inheritance and grants Generic All only to the current user.
+        let sd = SecurityDescriptor::from_sddl(&format!("D:P(A;;GA;;;{sid})"))?;
+        let mut sa = sd.security_attributes();
+
+        let tmp = path.with_extension(format!("tmp.{}", hex::encode(rand::random::<[u8; 8]>())));
+        let w_tmp = wide(&tmp);
+        let handle = unsafe {
+            CreateFileW(
+                w_tmp.as_ptr(),
+                FILE_GENERIC_WRITE,
+                FILE_SHARE_NONE,
+                &mut sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(anyhow!("CreateFileW failed for {}: {}", tmp.display(), unsafe { GetLastError() }));
+        }
+        let mut written = 0u32;
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                content.as_ptr(),
+                content.len().min(u32::MAX as usize) as u32,
+                &mut written,
+                null_mut(),
+            )
+        };
+        let write_err = if ok == 0 { Some(unsafe { GetLastError() }) } else { None };
+        unsafe { CloseHandle(handle) };
+        if let Some(err) = write_err {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("WriteFile failed: {err}");
+        }
+        if written as usize != content.len() {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("short write to {}", tmp.display());
+        }
+        let w_dst = wide(path);
+        let moved = unsafe { MoveFileExW(w_tmp.as_ptr(), w_dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if moved == 0 {
+            let err = unsafe { GetLastError() };
+            let _ = std::fs::remove_file(&tmp);
+            bail!("MoveFileExW failed: {err}");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
