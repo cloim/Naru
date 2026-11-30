@@ -556,6 +556,11 @@ pub async fn stop_kubernetes(log: &Log) -> Result<()> {
     Ok(())
 }
 
+/// Trusted per-user snapshot digest stored in `config_dir()` (separate from user-chosen `dataDir`).
+pub fn snapshot_trust_file(id: &str) -> std::path::PathBuf {
+    crate::state::config_dir().join("snapshots").join(format!("{id}.sha256"))
+}
+
 pub async fn snapshot(name: &str, log: &Log) -> Result<()> {
     require_managed()?;
     let s = status().await?;
@@ -569,11 +574,22 @@ pub async fn snapshot(name: &str, log: &Log) -> Result<()> {
     let result = async {
         command("wsl.exe", &args(["--export", DISTRO, &file.to_string_lossy()]), Opts::timeout(15 * 60).log(log)).await?;
         let bytes = tokio::fs::metadata(&file).await?.len();
+        let digest = sha256(&file).await?;
+        let trust = snapshot_trust_file(&id);
+        #[cfg(windows)]
+        crate::security::winacl::write_owner_only_file(&trust, digest.as_bytes())?;
+        #[cfg(not(windows))]
+        {
+            if let Some(p) = trust.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&trust, digest.as_bytes())?;
+        }
         atomic_json(
             &dir.join(format!("{id}.json")),
             &json!({
                 "id": id, "name": name, "createdAt": chrono::Utc::now().to_rfc3339(), "bytes": bytes,
-                "settings": settings().await?, "sha256": sha256(&file).await?,
+                "settings": settings().await?, "sha256": digest,
             }),
         )
         .await?;

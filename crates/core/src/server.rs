@@ -97,8 +97,14 @@ async fn security(State(app): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>
     let path = req.uri().path().to_string();
     // Local clients receive the token via Tauri initialization script or the owner-only session.token file,
     // never from an unauthenticated loopback endpoint. Only verified Tailscale Serve (https) sessions use /api/session.
-    if path == "/api/session" && scheme != "https" {
-        return forbidden("로컬 세션 토큰은 API로 발급하지 않습니다.");
+    if path == "/api/session" {
+        if scheme != "https" {
+            return forbidden("로컬 세션 토큰은 API로 발급하지 않습니다.");
+        }
+        #[cfg(all(windows, not(test)))]
+        if !crate::security::winacl::is_loopback_peer_tailscaled(peer, app.port) {
+            return forbidden("Tailscale Serve 프록시를 통한 원격 요청만 세션을 발급할 수 있습니다.");
+        }
     }
     // The terminal socket carries a one-time ticket instead of the token; it must come from a page.
     let terminal = path == "/api/terminal";
@@ -154,18 +160,42 @@ async fn engine_scope(req: Request, next: Next) -> Response {
     with_target(profile, next.run(req)).await
 }
 
-/// `<container>.localhost` and `<container>.naru.localhost` reach the container's first published port.
-async fn container_proxy(State(app): Shared, req: Request, next: Next) -> Response {
+/// `<container>.localhost` and `<container>.naru.localhost` reach the container's first published TCP port.
+async fn container_proxy(State(app): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
     static HOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([a-zA-Z0-9_-]+)\.(?:naru\.)?localhost(?::\d+)?$").unwrap());
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
     let Some(name) = HOST.captures(&host).map(|m| m[1].to_lowercase()) else { return next.run(req).await };
     if ["naru", "www", "app", "localhost"].contains(&name.as_str()) {
         return next.run(req).await;
     }
+    // Never proxy relayed container connections or requests arriving via Tailscale Serve / reverse proxies.
+    if crate::ports::is_relayed(peer) {
+        return forbidden("컨테이너에서 컨테이너 프록시에 접근할 수 없습니다.");
+    }
+    let has_proxy_header = req.headers().keys().any(|k| {
+        let s = k.as_str();
+        s.starts_with("tailscale-") || s == "x-forwarded-for" || s == "x-forwarded-host" || s == "forwarded"
+    });
+    if has_proxy_header {
+        return forbidden("원격 프록시를 통한 컨테이너 프록시 접근은 허용되지 않습니다.");
+    }
+    if req.headers().get("sec-fetch-site").is_some_and(|v| v == "cross-site") {
+        return forbidden("다른 사이트의 요청은 허용되지 않습니다.");
+    }
+    #[cfg(all(windows, not(test)))]
+    if crate::security::winacl::is_loopback_peer_tailscaled(peer, app.port) {
+        return forbidden("Tailscale Serve에서는 컨테이너 프록시에 접근할 수 없습니다.");
+    }
     let Ok(list) = engine::list("containers").await else { return next.run(req).await };
     let port = list.as_array().into_iter().flatten().find_map(|c| {
         let n = c["Names"][0].as_str().or(c["Id"].as_str()).unwrap_or_default().trim_start_matches('/').to_lowercase();
-        (n == name).then(|| c["Ports"].as_array().into_iter().flatten().find_map(|p| p["PublicPort"].as_u64())).flatten()
+        (n == name).then(|| {
+            c["Ports"].as_array().into_iter().flatten().find_map(|p| {
+                let is_tcp = p["Type"].as_str().is_none_or(|t| t.eq_ignore_ascii_case("tcp"));
+                let pub_port = p["PublicPort"].as_u64().filter(|&v| v > 0 && v < 65536)? as u16;
+                (is_tcp && !crate::ports::is_reserved(pub_port)).then_some(pub_port as u64)
+            })
+        }).flatten()
     });
     let Some(port) = port else {
         let page = format!(
@@ -310,39 +340,58 @@ async fn delete_container_file(Path(id): Path<String>, Query(q): Query<HashMap<S
 }
 
 /// A path inside a volume, never above its mount point.
+/// Returns `(mountpoint, rel)` so handlers can enforce symlink-free confinement inside `mountpoint`.
 async fn volume_path(id: &str, raw: &str) -> Result<(String, String)> {
     let id = id_param(id)?;
     let vol = engine::inspect("volumes", &id).await?;
     let mountpoint = vol["Mountpoint"].as_str().filter(|m| !m.is_empty()).ok_or_else(|| anyhow!("볼륨 마운트 경로를 찾을 수 없습니다."))?;
     let rel = normalize_posix(raw);
-    Ok((mountpoint.trim_end_matches('/').to_string() + &rel, rel))
+    Ok((mountpoint.trim_end_matches('/').to_string(), rel))
 }
 
+/// Shell helper that walks every component of `$2` under `$1` and fails closed if any
+/// component is a symlink (or if `check_leaf=1` and the leaf itself is a symlink).
+const VOL_NO_SYMLINK_PREFIX: &str = "\
+mp=\"$1\"; rel=\"$2\"; \
+cur=\"$mp\"; \
+old_ifs=\"$IFS\"; IFS=/; \
+for seg in $rel; do \
+  [ -z \"$seg\" ] && continue; \
+  [ -L \"$cur\" ] && { echo 'symlink component not allowed' >&2; exit 1; }; \
+  cur=\"$cur/$seg\"; \
+done; \
+IFS=\"$old_ifs\"; ";
+
 async fn volume_files(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let (dir, rel) = volume_path(&id, q.get("path").map_or("/", String::as_str)).await?;
-    let output = wsl(&args(["sh", "-c", LIST_DIR, "sh", &dir]), Opts::timeout(15)).await?;
+    let (mp, rel) = volume_path(&id, q.get("path").map_or("/", String::as_str)).await?;
+    let script = format!("{VOL_NO_SYMLINK_PREFIX}[ -L \"$cur\" ] && {{ echo 'symlink not allowed' >&2; exit 1; }}; ls -la -- \"$cur\" 2>/dev/null || true");
+    let output = wsl(&args(["sh", "-c", &script, "sh", &mp, &rel]), Opts::timeout(15)).await?;
     Ok(Json(json!({ "path": rel, "entries": parse_ls(&output, &rel) })))
 }
 
 async fn volume_file(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let (file, rel) = volume_path(&id, q.get("path").map_or("", String::as_str)).await?;
-    let text = wsl(&args(["cat", "--", &file]), Opts::timeout(15)).await?;
+    let (mp, rel) = volume_path(&id, q.get("path").map_or("", String::as_str)).await?;
+    let script = format!("{VOL_NO_SYMLINK_PREFIX}[ -L \"$cur\" ] && {{ echo 'symlink not allowed' >&2; exit 1; }}; cat -- \"$cur\"");
+    let text = wsl(&args(["sh", "-c", &script, "sh", &mp, &rel]), Opts::timeout(15)).await?;
     Ok(Json(json!({ "path": rel, "text": text })))
 }
 
 async fn save_volume_file(Path(id): Path<String>, Json(body): Json<Value>) -> ApiResult {
     let (path, text) = file_body(&body)?;
-    let (file, rel) = volume_path(&id, &path).await?;
-    wsl(&args(["sh", "-c", "cat > \"$1\"", "sh", &file]), Opts::timeout(15).input(text)).await?;
+    let (mp, rel) = volume_path(&id, &path).await?;
+    let script = format!("{VOL_NO_SYMLINK_PREFIX}[ -L \"$cur\" ] && {{ echo 'symlink not allowed' >&2; exit 1; }}; cat > \"$cur\"");
+    wsl(&args(["sh", "-c", &script, "sh", &mp, &rel]), Opts::timeout(15).input(text)).await?;
     Ok(Json(json!({ "ok": true, "path": rel })))
 }
 
 async fn delete_volume_file(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let (file, rel) = volume_path(&id, q.get("path").map_or("", String::as_str)).await?;
+    let (mp, rel) = volume_path(&id, q.get("path").map_or("", String::as_str)).await?;
     if rel == "/" {
         return Err(invalid("루트 디렉터리는 삭제할 수 없습니다.").into());
     }
-    wsl(&args(["rm", "-rf", "--", &file]), Opts::timeout(15)).await?;
+    // Reject any symlinked parent directory; if the leaf itself is a symlink, unlink only the symlink.
+    let script = format!("{VOL_NO_SYMLINK_PREFIX}if [ -L \"$cur\" ]; then rm -f -- \"$cur\"; else rm -rf -- \"$cur\"; fi");
+    wsl(&args(["sh", "-c", &script, "sh", &mp, &rel]), Opts::timeout(15)).await?;
     ok()
 }
 
@@ -375,7 +424,16 @@ async fn export_volume(Path(id): Path<String>) -> Result<Response, AppError> {
 
 async fn import_volume(Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult {
     let (mountpoint, _) = volume_path(&id, "/").await?;
-    let mut child = tar_child(&["-xzf", "-", "-C", &mountpoint])?;
+    // Refuse import if any pre-existing symlink inside the volume exists so tar cannot write through it as WSL root.
+    let symlinks = wsl(
+        &args(["sh", "-c", "find \"$1\" -type l -print -quit", "sh", &mountpoint]),
+        Opts::timeout(15),
+    )
+    .await?;
+    if !symlinks.trim().is_empty() {
+        return Err(invalid("볼륨 내부에 심볼릭 링크가 있어 안전하게 복원할 수 없습니다.").into());
+    }
+    let mut child = tar_child(&["-xozf", "-", "-C", &mountpoint])?;
     let mut stdin = child.stdin.take().unwrap();
     tokio::io::AsyncWriteExt::write_all(&mut stdin, &body).await?;
     drop(stdin);
@@ -1005,6 +1063,10 @@ fn routes(app: Arc<App>) -> Router {
 /// Marks jobs whose worker died while the server was down, and clears a stale runtime lock.
 async fn recover() -> Result<()> {
     tokio::fs::create_dir_all(data()).await?;
+    #[cfg(windows)]
+    if let Err(e) = crate::security::winacl::harden_owner_only_dir(&data()) {
+        eprintln!("데이터 폴더 ACL 적용 경고: {e}");
+    }
     for mut job in job_list().await? {
         let active = matches!(job["state"].as_str(), Some("running" | "queued"));
         let alive = job["pid"].as_u64().is_some_and(|pid| crate::runner::process_alive(pid as u32));
@@ -1073,6 +1135,7 @@ pub async fn run_with_token(port: u16, token: String) -> Result<()> {
     crate::ports::reserve_port(port);
     crate::ports::reserve_port(port + 1);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let listener_v6 = tokio::net::TcpListener::bind(("::1", port)).await.ok();
     let remote = app.remote.read().unwrap().as_ref().map(|r| format!(" | https://{}", r.host)).unwrap_or_default();
     println!("Naru http://127.0.0.1:{port} | {}{remote}", data().display());
     // NARU_API_ONLY serves the API alone, for tests that run beside an installed Naru: no pipes, bridges,
@@ -1081,13 +1144,17 @@ pub async fn run_with_token(port: u16, token: String) -> Result<()> {
     if !api_only {
         start_docker_bridge();
         start_compat_bridge();
-        crate::ports::start_port_forwarding();
-        *app.kubernetes.lock().unwrap() = Some(start_kubernetes_bridge(settings().await?.kubernetes.port));
+        // Reserve and start Naru's own listeners BEFORE inbound port forwarding so a running container
+        // cannot race to bind 127.0.0.1 or [::1] on port+1 or kubernetes.port.
+        let k8s_port = settings().await?.kubernetes.port;
+        crate::ports::reserve_port(k8s_port);
+        *app.kubernetes.lock().unwrap() = Some(start_kubernetes_bridge(k8s_port));
         tokio::spawn(async move {
             if let Err(e) = crate::extensions::serve_isolated(port).await {
                 eprintln!("확장 격리 서버: {e}");
             }
         });
+        crate::ports::start_port_forwarding();
     }
     // Containers with a restart policy come back only when the engine starts with the server.
     if !api_only && settings().await?.auto_start && crate::onboarding::onboarded().await {
@@ -1103,7 +1170,14 @@ pub async fn run_with_token(port: u16, token: String) -> Result<()> {
             }
         });
     }
-    let service = routes(app).into_make_service_with_connect_info::<SocketAddr>();
+    let router = routes(app);
+    if let Some(v6) = listener_v6 {
+        let router_v6 = router.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(v6, router_v6.into_make_service_with_connect_info::<SocketAddr>()).await;
+        });
+    }
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, service).await?;
     Ok(())
 }
@@ -1222,5 +1296,26 @@ mod tests {
         let res = router.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // container_proxy must reject requests carrying Tailscale or reverse-proxy headers.
+        let mut req = axum::http::Request::builder()
+            .uri("/")
+            .header("host", "whoami.localhost:49170")
+            .header("tailscale-user-login", "notallowed@example.com")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let res = routes(Arc::new(App {
+            port: 49170,
+            token: "secret-token".into(),
+            remote: std::sync::RwLock::new(None),
+            kubernetes: Mutex::new(None),
+            cache: Mutex::new(HashMap::new()),
+            completed_jobs: Mutex::new(String::new()),
+        }))
+        .oneshot(req)
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
     }
 }

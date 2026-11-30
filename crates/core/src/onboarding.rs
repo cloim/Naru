@@ -148,6 +148,9 @@ fn validate_dir(raw: &str) -> Result<PathBuf> {
         return Err(invalid("데이터 폴더는 드라이브부터 시작하는 전체 경로로 입력해 주세요."));
     }
     std::fs::create_dir_all(&path).map_err(|e| invalid(format!("폴더를 만들 수 없습니다: {e}")))?;
+    #[cfg(windows)]
+    crate::security::winacl::harden_owner_only_dir(&path)
+        .map_err(|e| invalid(format!("데이터 폴더 접근 권한을 설정할 수 없습니다: {e}")))?;
     let probe = path.join(format!(".naru-write-test-{}", std::process::id()));
     std::fs::write(&probe, b"ok").map_err(|e| invalid(format!("폴더에 쓸 수 없습니다: {e}")))?;
     let _ = std::fs::remove_file(probe);
@@ -168,6 +171,11 @@ async fn validate_port(raw: &Value) -> Result<u16> {
         for p in [port, port + 1] {
             if std::net::TcpListener::bind(("127.0.0.1", p)).is_err() {
                 return Err(invalid(format!("포트 {p}를 다른 프로그램이 사용하고 있습니다. 다른 번호를 골라 주세요.")));
+            }
+            if let Err(e) = std::net::TcpListener::bind(("::1", p)) {
+                if !matches!(e.kind(), std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported) {
+                    return Err(invalid(format!("포트 {p} (IPv6)를 다른 프로그램이 사용하고 있습니다. 다른 번호를 골라 주세요.")));
+                }
             }
         }
     }
