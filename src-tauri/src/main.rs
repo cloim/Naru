@@ -22,6 +22,22 @@ fn port() -> u16 {
     *PORT.get_or_init(state::app_port)
 }
 
+/// Generated once per app process: passed to the local server and injected directly into the Tauri window.
+fn session_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(server::generate_token).as_str()
+}
+
+fn token_init_script(port: u16, token: &str) -> String {
+    format!(
+        "(function(){{\
+            if(location.origin==='http://127.0.0.1:{port}'||location.origin==='http://localhost:{port}'){{\
+                Object.defineProperty(window,'__NARU_TOKEN__',{{value:'{token}',configurable:false,enumerable:false,writable:false}});\
+            }}\
+        }})();"
+    )
+}
+
 /// The folder holding `dist/` and `scripts/`: next to the installed executable,
 /// or the repository when running a development build from target/.
 fn resources() -> PathBuf {
@@ -75,6 +91,7 @@ fn show(app: &AppHandle) {
         .center()
         .maximized(setup)
         .background_color(tauri::window::Color(22, 61, 53, 255))
+        .initialization_script(&token_init_script(port(), session_token()))
         .build();
     // Without a window there is nothing to show the user, so say why and end instead of idling in the tray.
     let window = match built {
@@ -140,6 +157,10 @@ fn main() {
     state::init_root(resources());
     state::migrate_legacy_config();
     match argv.get(1).map(String::as_str) {
+        Some("--compact-disk") => {
+            let pipe = argv.get(2).cloned().unwrap_or_default();
+            std::process::exit(naru_core::disk::run_elevated_helper(&pipe));
+        }
         Some("--worker") => {
             let id = argv.get(2).cloned().unwrap_or_default();
             std::process::exit(runtime().block_on(worker::run_worker(&id)));
@@ -183,8 +204,9 @@ fn main() {
                 executable: std::env::current_exe()?,
             });
             let failed = handle.clone();
+            let token = session_token().to_string();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = server::run(port()).await {
+                if let Err(e) = server::run_with_token(port(), token).await {
                     preflight::show_error(&format!("Naru를 시작하지 못했습니다.\n\n{e}"));
                     failed.exit(1);
                 }

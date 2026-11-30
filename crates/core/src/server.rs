@@ -88,13 +88,18 @@ async fn security(State(app): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>
         return forbidden("컨테이너에서 Naru API에 접근할 수 없습니다.");
     }
     let headers = req.headers();
-    if access(&access_request(headers, Some(peer)), app.port, app.remote.read().unwrap().as_ref()).is_none() {
+    let Some(scheme) = access(&access_request(headers, Some(peer)), app.port, app.remote.read().unwrap().as_ref()) else {
         return forbidden("허용되지 않은 Host 또는 출처입니다.");
-    }
+    };
     if headers.get("sec-fetch-site").is_some_and(|v| v == "cross-site") {
         return forbidden("다른 사이트의 요청은 허용되지 않습니다.");
     }
     let path = req.uri().path().to_string();
+    // Local clients receive the token via Tauri initialization script or the owner-only session.token file,
+    // never from an unauthenticated loopback endpoint. Only verified Tailscale Serve (https) sessions use /api/session.
+    if path == "/api/session" && scheme != "https" {
+        return forbidden("로컬 세션 토큰은 API로 발급하지 않습니다.");
+    }
     // The terminal socket carries a one-time ticket instead of the token; it must come from a page.
     let terminal = path == "/api/terminal";
     if terminal && headers.get("origin").is_none() {
@@ -111,7 +116,7 @@ async fn security(State(app): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>
     h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
     h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
     h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
-    if path.starts_with("/api/") && path != "/api/session" {
+    if path.starts_with("/api/") {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
@@ -1020,13 +1025,45 @@ async fn recover() -> Result<()> {
     Ok(())
 }
 
+/// Generates a fresh 256-bit hex session token.
+pub fn generate_token() -> String {
+    hex::encode(rand::random::<[u8; 32]>())
+}
+
+/// Location of the current session token file (readable only by the current Windows user).
+pub fn session_token_file() -> std::path::PathBuf {
+    data().join("session.token")
+}
+
+fn write_session_token(token: &str) -> Result<()> {
+    let file = session_token_file();
+    #[cfg(windows)]
+    {
+        crate::security::winacl::write_owner_only_file(&file, token.as_bytes())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&file, token)?;
+        Ok(())
+    }
+}
+
 /// Starts every Naru service and serves until the process ends.
 pub async fn run(port: u16) -> Result<()> {
+    run_with_token(port, generate_token()).await
+}
+
+/// Starts every Naru service using the supplied session token (used by Tauri to inject the token into its window).
+pub async fn run_with_token(port: u16, token: String) -> Result<()> {
     LazyLock::force(&START);
     recover().await?;
+    write_session_token(&token)?;
     let app = Arc::new(App {
         port,
-        token: hex::encode(rand::random::<[u8; 32]>()),
+        token,
         remote: std::sync::RwLock::new(load_remote(&remote_file())),
         kubernetes: Mutex::new(None),
         cache: Mutex::new(HashMap::new()),
@@ -1142,5 +1179,48 @@ mod tests {
         assert!(!check("file:///C:/Windows/notepad.exe"));
         assert!(!check("javascript:alert(1)"));
         assert!(!check("not a url"));
+    }
+
+    #[tokio::test]
+    async fn local_session_endpoint_is_forbidden_while_tailscale_remote_is_allowed() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let remote = Remote {
+            host: "pc.tail.ts.net:8461".into(),
+            users: ["me@example.com".into()].into(),
+        };
+        let app = Arc::new(App {
+            port: 49170,
+            token: "secret-token".into(),
+            remote: std::sync::RwLock::new(Some(remote)),
+            kubernetes: Mutex::new(None),
+            cache: Mutex::new(HashMap::new()),
+            completed_jobs: Mutex::new(String::new()),
+        });
+        let router = routes(app);
+        let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+
+        // Local loopback request to /api/session must be rejected with 403.
+        let mut req = axum::http::Request::builder()
+            .uri("/api/session")
+            .header("host", "127.0.0.1:49170")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let res = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Verified Tailscale Serve remote request to /api/session succeeds with no-store.
+        let mut req = axum::http::Request::builder()
+            .uri("/api/session")
+            .header("host", "pc.tail.ts.net:8461")
+            .header("tailscale-user-login", "me@example.com")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let res = router.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
     }
 }
