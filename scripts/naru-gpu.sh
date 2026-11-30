@@ -8,13 +8,8 @@ marker=/usr/local/bin/nvidia-cdi-hook
 [ "${0##*/}" = nvidia-cdi-hook ] && exit 0
 if [ "${1:-}" = hook ]; then
   # OCI createContainer hook: register /usr/lib/wsl/lib in the container's ld cache.
-  # It runs as root with every capability, before the container is isolated, so nothing from the image
-  # (its ldconfig, its symlinks) is used here: naru-agent confines it to the container root first.
-  bundle=$(sed -n 's/.*"bundle" *: *"\([^"]*\)".*/\1/p')
-  root=$(sed -n 's/.*"root" *: *{[^}]*"path" *: *"\([^"]*\)".*/\1/p' "$bundle/config.json")
-  case "$root" in /*) ;; *) root="$bundle/$root" ;; esac
-  [ -d "$root" ] || exit 0
-  /usr/local/bin/naru-agent gpu-ldcache "$root" </dev/null >/dev/null 2>&1 || true
+  # Parse OCI State JSON and config.json strictly in naru-agent (serde_json) rather than shell sed.
+  /usr/local/bin/naru-agent gpu-ldcache-hook >/dev/null 2>&1 || true
   exit 0
 fi
 if [ ! -c /dev/dxg ] || [ ! -e /usr/lib/wsl/lib/libcuda.so.1 ]; then

@@ -600,14 +600,17 @@ async fn update_container(job_id: &str, p: &Value, log: &Log) -> Result<()> {
             .and_then(|labels| labels.get(LABEL_SERVICE))
             .and_then(Value::as_str),
     ) {
-        let containers = engine::list("containers").await?;
-        let project = find_project(project_name, &containers).await?;
-        if !project.files_found {
-            bail!("Compose 원본 파일을 찾을 수 없어 설정을 변경할 수 없습니다.");
+        let images = engine::list("images").await?;
+        if projects::compose_identity_set_at_create(inspect, &images) {
+            let containers = engine::list("containers").await?;
+            let project = find_project(project_name, &containers).await?;
+            if !project.files_found {
+                bail!("Compose 원본 파일을 찾을 수 없어 설정을 변경할 수 없습니다.");
+            }
+            projects::update_service(&project, service_name, p, log).await?;
+            log("Compose 서비스 설정 변경 완료.\n");
+            return Ok(());
         }
-        projects::update_service(&project, service_name, p, log).await?;
-        log("Compose 서비스 설정 변경 완료.\n");
-        return Ok(());
     }
 
     let host = &inspect["HostConfig"];
@@ -929,10 +932,32 @@ async fn install_cli(log: &Log) -> Result<()> {
 
 async fn restore_snapshot(id: &str, log: &Log) -> Result<()> {
     let dir = data().join("snapshots");
-    let meta: Value = read_json(&dir.join(format!("{id}.json")), None).await?;
+    let meta_path = dir.join(format!("{id}.json"));
+    let meta: Value = read_json(&meta_path, None).await?;
     let tar = dir.join(format!("{id}.tar"));
-    if Some(sha256(&tar).await?.as_str()) != meta["sha256"].as_str() {
+    // Hold a read-only shared handle (no write/delete sharing) across hash verification and `wsl --import`
+    // so no other process can modify, rename, or replace the tar archive between check and use (TOCTOU).
+    #[cfg(windows)]
+    let _tar_lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        crate::security::winacl::verify_path_owner_is_trusted(&tar)?;
+        crate::security::winacl::verify_path_owner_is_trusted(&meta_path)?;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&tar)?
+    };
+    let actual_sha = sha256(&tar).await?;
+    if Some(actual_sha.as_str()) != meta["sha256"].as_str() {
         bail!("스냅샷 검증 실패.");
+    }
+    let trust_path = runtime::snapshot_trust_file(id);
+    if trust_path.exists() {
+        let trusted = tokio::fs::read_to_string(&trust_path).await?;
+        if trusted.trim() != actual_sha {
+            bail!("스냅샷 신뢰 해시 검증에 실패했습니다.");
+        }
     }
     runtime::stop(log).await?;
     let stamp = chrono::Utc::now().timestamp_millis();

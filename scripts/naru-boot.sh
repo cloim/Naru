@@ -34,7 +34,15 @@ rm -f /run/naru/port-relay /run/naru/relay-key /run/naru/agent-ready
 (umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > /run/naru/relay-key)
 ip netns del naru-engine 2>/dev/null || true
 ip link del naru0 2>/dev/null || true
-if [ "$(wslinfo --networking-mode 2>/dev/null)" = 'nat' ]; then
+net_mode=$(wslinfo --networking-mode 2>/dev/null || echo unknown)
+if [ "$net_mode" != 'nat' ]; then
+  echo "Naru requires WSL NAT networking mode for container-to-host isolation (detected: $net_mode)." >&2
+  if [ "${NARU_ALLOW_NON_NAT:-0}" != '1' ]; then
+    echo "Refusing to start engine without naru-engine netns; set networkingMode=nat in .wslconfig or NARU_ALLOW_NON_NAT=1 to override." >&2
+    exit 1
+  fi
+fi
+if [ "$net_mode" = 'nat' ]; then
   ip netns add naru-engine
   ip link add naru0 type veth peer name eth0 netns naru-engine
   ip addr add 198.19.249.1/30 dev naru0

@@ -75,6 +75,8 @@ pub fn label<'a>(container: &'a Value, key: &str) -> Option<&'a str> {
 
 /// The labels naming the files Naru hands to Compose.
 const PATH_LABELS: [&str; 3] = [LABEL_WORKING_DIR, LABEL_CONFIG_FILES, LABEL_ENV_FILES];
+/// The labels identifying which Compose project and service a container belongs to.
+const IDENTITY_LABELS: [&str; 2] = [LABEL_PROJECT, LABEL_SERVICE];
 
 /// Whether a container's Compose path labels were set when it was created (by Compose or the user)
 /// rather than inherited from its image: an image's LABELs are copied to every container run from it,
@@ -89,6 +91,24 @@ fn labels_set_at_create(container: &Value, images: &Value) -> bool {
     PATH_LABELS.iter().all(|key| match (label(container, key), image["Labels"][*key].as_str()) {
         (Some(value), Some(inherited)) => value != inherited,
         _ => true,
+    })
+}
+
+/// Whether `com.docker.compose.project` and `com.docker.compose.service` on an inspected container
+/// were set at container creation time rather than inherited from its image's LABELs.
+pub fn compose_identity_set_at_create(inspect: &Value, images: &Value) -> bool {
+    let image_id = inspect["Image"].as_str().unwrap_or_default();
+    let Some(image) = images.as_array().into_iter().flatten().find(|i| !image_id.is_empty() && i["Id"].as_str() == Some(image_id)) else {
+        return false;
+    };
+    let container_labels = inspect["Config"]["Labels"].as_object();
+    IDENTITY_LABELS.iter().all(|key| {
+        let c_val = container_labels.and_then(|m| m.get(*key)).and_then(Value::as_str);
+        let i_val = image["Labels"][*key].as_str();
+        match (c_val, i_val) {
+            (Some(value), Some(inherited)) => value != inherited,
+            _ => true,
+        }
     })
 }
 
@@ -611,6 +631,7 @@ pub async fn compose(project: &Project, extra: &[String], log: &Log) -> Result<S
         all.extend(compose_args(project, &working_dir, &files, extra));
         return remote_command(&all, opts).await;
     }
+    crate::bridge::verify_naru_pipe_owner()?;
     let binary = ensure_windows_tool("compose", log).await?;
     let mut opts = opts;
     opts.cwd = Some(PathBuf::from(&project.known.working_dir));
@@ -713,5 +734,37 @@ services:
             document["services"]["db"]["image"].as_str(),
             Some("postgres")
         );
+    }
+
+    #[test]
+    fn compose_identity_rejects_image_inherited_labels() {
+        let images = json!([{
+            "Id": "sha256:abc",
+            "Labels": {
+                "com.docker.compose.project": "victim",
+                "com.docker.compose.service": "web"
+            }
+        }]);
+        let inherited = json!({
+            "Image": "sha256:abc",
+            "Config": {
+                "Labels": {
+                    "com.docker.compose.project": "victim",
+                    "com.docker.compose.service": "web"
+                }
+            }
+        });
+        assert!(!compose_identity_set_at_create(&inherited, &images));
+
+        let real_compose = json!({
+            "Image": "sha256:abc",
+            "Config": {
+                "Labels": {
+                    "com.docker.compose.project": "real-proj",
+                    "com.docker.compose.service": "api"
+                }
+            }
+        });
+        assert!(compose_identity_set_at_create(&real_compose, &images));
     }
 }

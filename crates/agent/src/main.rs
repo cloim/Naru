@@ -604,6 +604,9 @@ fn main() -> Result<()> {
         let Some(root) = argv.get(2).filter(|_| argv.len() == 3) else { bail!("usage: naru-agent gpu-ldcache <rootfs>") };
         std::process::exit(ldcache::run(root));
     }
+    if argv.get(1).map(String::as_str) == Some("gpu-ldcache-hook") {
+        std::process::exit(ldcache::run_from_oci_stdin());
+    }
     if argv.len() > 1 {
         bail!("unknown command: {}", argv[1]);
     }

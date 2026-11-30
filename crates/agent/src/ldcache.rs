@@ -50,9 +50,60 @@ fn check(rc: libc::c_long, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+const ALLOWED_ROOT_PREFIXES: [&str; 4] = [
+    "/var/lib/naru/",
+    "/run/containerd/",
+    "/run/docker/",
+    "/run/k3s/",
+];
+
+fn valid_container_root(root: &str) -> bool {
+    if !root.starts_with('/') || root.contains('\0') || root.split('/').any(|s| s == "..") {
+        return false;
+    }
+    if !ALLOWED_ROOT_PREFIXES.iter().any(|p| root.starts_with(p)) {
+        return false;
+    }
+    std::path::Path::new(root).is_dir()
+}
+
+/// Parses OCI State JSON from stdin, reads `<bundle>/config.json`, validates `root.path`, and runs `run()`.
+pub fn run_from_oci_stdin() -> i32 {
+    use std::io::Read;
+    let mut raw = String::new();
+    if std::io::stdin().take(256 * 1024).read_to_string(&mut raw).is_err() {
+        return 2;
+    }
+    let Ok(state) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return 2;
+    };
+    let Some(bundle) = state.get("bundle").and_then(|v| v.as_str()) else {
+        return 2;
+    };
+    if !bundle.starts_with('/') || bundle.contains('\0') || bundle.split('/').any(|s| s == "..") {
+        return 2;
+    }
+    let config_path = std::path::Path::new(bundle).join("config.json");
+    let Ok(cfg_text) = std::fs::read_to_string(&config_path) else {
+        return 2;
+    };
+    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&cfg_text) else {
+        return 2;
+    };
+    let Some(root_rel) = cfg.get("root").and_then(|r| r.get("path")).and_then(|v| v.as_str()) else {
+        return 2;
+    };
+    let root = if root_rel.starts_with('/') {
+        root_rel.to_string()
+    } else {
+        format!("{}/{}", bundle.trim_end_matches('/'), root_rel)
+    };
+    run(&root)
+}
+
 /// Runs the hook for `root` and waits for it; failures are reported but never block the container.
 pub fn run(root: &str) -> i32 {
-    if !root.starts_with('/') || root.contains('\0') || !std::path::Path::new(root).is_dir() {
+    if !valid_container_root(root) {
         eprintln!("gpu-ldcache: invalid root");
         return 2;
     }
@@ -104,10 +155,27 @@ fn sandbox(root: &str) -> Result<(), String> {
     unsafe {
         // Nothing mounted here propagates back to the runtime's namespace.
         check(libc::mount(none, slash.as_ptr(), none, libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()) as _, "make private")?;
-        check(libc::mount(rootc.as_ptr(), rootc.as_ptr(), none, libc::MS_BIND | libc::MS_REC, std::ptr::null()) as _, "bind root")?;
+        // Non-recursive MS_BIND so pre-mounted container submounts (/proc, /sys, /dev) are NOT carried
+        // into the pivoted sandbox where init-userns UID 0 could write /proc/sys/* before maskedPaths apply.
+        check(libc::mount(rootc.as_ptr(), rootc.as_ptr(), none, libc::MS_BIND, std::ptr::null()) as _, "bind root")?;
         // Device nodes or setuid files the image ships stay inert.
         let remount = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_NODEV | libc::MS_NOSUID;
         check(libc::mount(none, rootc.as_ptr(), none, remount, std::ptr::null()) as _, "remount root")?;
+        // Bind-mount only /usr/lib/wsl read-only inside the container root so ldconfig can index WSL CUDA libs.
+        let wsl_src = c("/usr/lib/wsl");
+        let wsl_dst_str = format!("{}/usr/lib/wsl", root.trim_end_matches('/'));
+        if std::path::Path::new("/usr/lib/wsl").is_dir() && std::path::Path::new(&wsl_dst_str).is_dir() {
+            let wsl_dst = c(&wsl_dst_str);
+            if libc::mount(wsl_src.as_ptr(), wsl_dst.as_ptr(), none, libc::MS_BIND, std::ptr::null()) == 0 {
+                let _ = libc::mount(
+                    none,
+                    wsl_dst.as_ptr(),
+                    none,
+                    libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
+                    std::ptr::null(),
+                );
+            }
+        }
         check(libc::chdir(rootc.as_ptr()) as _, "chdir root")?;
         check(libc::syscall(libc::SYS_pivot_root, dot.as_ptr(), dot.as_ptr()), "pivot_root")?;
         // The old root is stacked under the new one; detach it so nothing outside stays reachable.

@@ -111,6 +111,20 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Formats remote argv safely for any login shell (including POSIX sh/bash/zsh and non-POSIX fish).
+/// When no argument contains a backslash or CR/LF, POSIX single-quoting is already safe in both POSIX sh
+/// and fish; otherwise we base64-encode the POSIX command so the remote login shell sees only `[A-Za-z0-9+/=]`.
+fn format_remote_command(remote: &[String]) -> String {
+    let quoted = remote.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+    let needs_b64 = remote.iter().any(|a| a.contains(['\\', '\r', '\n']));
+    if !needs_b64 {
+        return quoted;
+    }
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(quoted.as_bytes());
+    format!("sh -c \"$(printf %s {b64} | base64 -d)\"")
+}
+
 pub fn ssh_args(profile: &Target, remote: &[String]) -> Result<Vec<String>> {
     let p = Profile::parse(serde_json::json!({
         "name": if profile.name.is_empty() { "engine" } else { &profile.name },
@@ -145,7 +159,7 @@ pub fn ssh_args(profile: &Target, remote: &[String]) -> Result<Vec<String>> {
     if !p.identity_file.is_empty() {
         out.extend(["-i".into(), p.identity_file]);
     }
-    out.extend(["--".into(), p.host, remote.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")]);
+    out.extend(["--".into(), p.host, format_remote_command(remote)]);
     Ok(out)
 }
 
@@ -205,6 +219,11 @@ mod tests {
         t.port = Some(2222);
         let a = ssh_args(&t, &["docker".into(), "ps".into(), "it's".into()]).unwrap();
         assert_eq!(&a[a.len() - 2..], ["box.example.com", "'docker' 'ps' 'it'\\''s'"]);
+        // Arguments containing backslashes use base64 framing so non-POSIX login shells (like fish) cannot break quoting.
+        let b = ssh_args(&t, &["docker".into(), "create".into(), "--label".into(), r"z=x\".into(), "--label".into(), "a= ;id; #".into()]).unwrap();
+        let cmd = b.last().unwrap();
+        assert!(cmd.starts_with("sh -c \"$(printf %s "));
+        assert!(!cmd.contains('\\'));
         assert!(a.windows(2).any(|w| w == ["-p", "2222"]));
         assert!(a.windows(2).any(|w| w == ["-l", "dev"]));
         assert!(a.windows(2).any(|w| w == ["-o", "ServerAliveInterval=15"]));
