@@ -31,7 +31,7 @@ fn session_token() -> &'static str {
 fn token_init_script(port: u16, token: &str) -> String {
     format!(
         "(function(){{\
-            if(location.origin==='http://127.0.0.1:{port}'||location.origin==='http://localhost:{port}'){{\
+            if(location.origin==='http://127.0.0.1:{port}'){{\
                 Object.defineProperty(window,'__NARU_TOKEN__',{{value:'{token}',configurable:false,enumerable:false,writable:false}});\
             }}\
         }})();"
@@ -84,6 +84,7 @@ fn show(app: &AppHandle) {
     }
     // Setup opens maximized so every step has room; afterwards the window opens centered.
     let setup = !state::app_config().onboarded;
+    let expected_port = port();
     let built = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(splash_url()))
         .title("Naru")
         .inner_size(1460.0, 860.0)
@@ -91,7 +92,14 @@ fn show(app: &AppHandle) {
         .center()
         .maximized(setup)
         .background_color(tauri::window::Color(22, 61, 53, 255))
-        .initialization_script(&token_init_script(port(), session_token()))
+        .initialization_script(&token_init_script(expected_port, session_token()))
+        .on_navigation(move |url| {
+            url.scheme() == "data"
+                || url.as_str() == "about:blank"
+                || (url.scheme() == "http"
+                    && url.host_str() == Some("127.0.0.1")
+                    && url.port() == Some(expected_port))
+        })
         .build();
     // Without a window there is nothing to show the user, so say why and end instead of idling in the tray.
     let window = match built {
@@ -155,12 +163,13 @@ fn main() {
     pin_dll_search();
     let argv: Vec<String> = std::env::args().collect();
     state::init_root(resources());
+    // Dispatch the elevated helper BEFORE touching any user-profile directories (migrate_legacy_config).
+    if argv.get(1).map(String::as_str) == Some("--compact-disk") {
+        let pipe = argv.get(2).cloned().unwrap_or_default();
+        std::process::exit(naru_core::disk::run_elevated_helper(&pipe));
+    }
     state::migrate_legacy_config();
     match argv.get(1).map(String::as_str) {
-        Some("--compact-disk") => {
-            let pipe = argv.get(2).cloned().unwrap_or_default();
-            std::process::exit(naru_core::disk::run_elevated_helper(&pipe));
-        }
         Some("--worker") => {
             let id = argv.get(2).cloned().unwrap_or_default();
             std::process::exit(runtime().block_on(worker::run_worker(&id)));
