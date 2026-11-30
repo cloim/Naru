@@ -27,8 +27,19 @@ pub fn system() -> Option<String> {
     None
 }
 
+fn port_free(p: u16) -> bool {
+    if std::net::TcpListener::bind(("127.0.0.1", p)).is_err() {
+        return false;
+    }
+    match std::net::TcpListener::bind(("::1", p)) {
+        Ok(_) => true,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported) => true,
+        Err(_) => false,
+    }
+}
+
 fn free_pair(port: u16) -> bool {
-    [port, port + 1].iter().all(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+    [port, port + 1].iter().all(|p| port_free(*p))
 }
 
 pub enum PortCheck {

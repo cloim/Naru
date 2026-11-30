@@ -631,7 +631,7 @@ async fn service(ext: &Value, id: &str, config: &Value) -> Result<Response> {
     Ok(Json(serde_json::from_str::<Value>(body).unwrap_or_else(|_| Value::String(body.to_string()))).into_response())
 }
 
-/// The isolated extension origin on port + 1.
+/// The isolated extension origin on port + 1 (binds both 127.0.0.1 and [::1] to prevent IPv6 squatting).
 pub async fn serve_isolated(port: u16) -> Result<()> {
     let state = Isolated { port };
     let app = Router::new()
@@ -640,9 +640,16 @@ pub async fn serve_isolated(port: u16) -> Result<()> {
         .fallback(asset)
         .layer(axum::middleware::from_fn_with_state(state.clone(), isolate))
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port + 1)).await?;
+    let listener_v4 = tokio::net::TcpListener::bind(("127.0.0.1", port + 1)).await?;
+    let listener_v6 = tokio::net::TcpListener::bind(("::1", port + 1)).await.ok();
     println!("Extension isolation http://127.0.0.1:{}", port + 1);
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    if let Some(v6) = listener_v6 {
+        let app_v6 = app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(v6, app_v6.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+        });
+    }
+    axum::serve(listener_v4, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
 

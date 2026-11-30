@@ -81,24 +81,73 @@ pub fn token_matches(supplied: &str, expected: &str) -> bool {
 pub mod winacl {
     use anyhow::{anyhow, bail, Result};
     use std::ffi::OsStr;
+    use std::net::{IpAddr, SocketAddr};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetNamedSecurityInfoW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, MoveFileExW, WriteFile, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
         FILE_SHARE_NONE, MOVEFILE_REPLACE_EXISTING,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
     pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
         s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn sid_to_string(sid: PSID) -> Result<String> {
+        let mut sid_ptr: *mut u16 = null_mut();
+        if ConvertSidToStringSidW(sid, &mut sid_ptr) == 0 {
+            bail!("ConvertSidToStringSidW failed: {}", GetLastError());
+        }
+        let mut len = 0usize;
+        while *sid_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+        LocalFree(sid_ptr.cast());
+        Ok(s)
+    }
+
+    unsafe fn token_user_sid(token: HANDLE) -> Result<String> {
+        let mut needed = 0u32;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+        if needed == 0 {
+            bail!("GetTokenInformation size failed: {}", GetLastError());
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), needed, &mut needed) == 0 {
+            bail!("GetTokenInformation failed: {}", GetLastError());
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        sid_to_string(user.User.Sid)
     }
 
     /// Returns the string SID of the current process's user account (e.g. `S-1-5-21-...`).
@@ -108,33 +157,14 @@ pub mod winacl {
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
                 bail!("OpenProcessToken failed: {}", GetLastError());
             }
-            let mut needed = 0u32;
-            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
-            if needed == 0 {
-                let err = GetLastError();
-                CloseHandle(token);
-                bail!("GetTokenInformation size failed: {err}");
-            }
-            let mut buf = vec![0u8; needed as usize];
-            if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), needed, &mut needed) == 0 {
-                let err = GetLastError();
-                CloseHandle(token);
-                bail!("GetTokenInformation failed: {err}");
-            }
+            let res = token_user_sid(token);
             CloseHandle(token);
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut sid_ptr: *mut u16 = null_mut();
-            if ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) == 0 {
-                bail!("ConvertSidToStringSidW failed: {}", GetLastError());
-            }
-            let mut len = 0usize;
-            while *sid_ptr.add(len) != 0 {
-                len += 1;
-            }
-            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
-            LocalFree(sid_ptr.cast());
-            Ok(sid)
+            res
         }
+    }
+
+    fn is_trusted_sid(sid: &str, current: &str) -> bool {
+        sid == current || sid == "S-1-5-18" || sid == "S-1-5-32-544"
     }
 
     /// RAII wrapper around a Win32 SECURITY_DESCRIPTOR allocated from SDDL.
@@ -177,6 +207,197 @@ pub mod winacl {
                 unsafe { LocalFree(self.ptr) };
             }
         }
+    }
+
+    /// Applies a protected (non-inheriting) DACL to a directory granting Full Control only to
+    /// the current user SID, Administrators, and SYSTEM, with object/container inheritance for children.
+    pub fn harden_owner_only_dir(path: &Path) -> Result<()> {
+        let sid = current_user_sid()?;
+        let sd = SecurityDescriptor::from_sddl(&format!(
+            "D:P(A;OICI;GA;;;{sid})(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)"
+        ))?;
+        let mut dacl_present = 0i32;
+        let mut dacl: *mut ACL = null_mut();
+        let mut dacl_defaulted = 0i32;
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(sd.ptr, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        };
+        if ok == 0 || dacl_present == 0 || dacl.is_null() {
+            bail!("GetSecurityDescriptorDacl failed: {}", unsafe { GetLastError() });
+        }
+        let mut w_path = wide(path);
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                w_path.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            bail!("SetNamedSecurityInfoW failed for {}: Win32 error {rc}", path.display());
+        }
+        Ok(())
+    }
+
+    /// Verifies that `path` is owned by the current user, Administrators, or SYSTEM.
+    pub fn verify_path_owner_is_trusted(path: &Path) -> Result<()> {
+        let current = current_user_sid()?;
+        let w_path = wide(path);
+        let mut owner: PSID = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                w_path.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            bail!("GetNamedSecurityInfoW failed for {}: Win32 error {rc}", path.display());
+        }
+        let owner_sid = unsafe { sid_to_string(owner) };
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+        let owner_sid = owner_sid?;
+        if !is_trusted_sid(&owner_sid, &current) {
+            bail!("신뢰할 수 없는 소유자({})의 경로입니다: {}", owner_sid, path.display());
+        }
+        Ok(())
+    }
+
+    /// Verifies that the server process hosting `pipe_handle` belongs to the current user,
+    /// Administrators, or SYSTEM.
+    pub fn verify_pipe_server_is_trusted(pipe_handle: HANDLE) -> Result<()> {
+        let current = current_user_sid()?;
+        let mut pid = 0u32;
+        if unsafe { GetNamedPipeServerProcessId(pipe_handle, &mut pid) } == 0 || pid == 0 {
+            bail!("GetNamedPipeServerProcessId failed: {}", unsafe { GetLastError() });
+        }
+        let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc.is_null() {
+            bail!("OpenProcess(pid={pid}) failed: {}", unsafe { GetLastError() });
+        }
+        let mut token: HANDLE = null_mut();
+        let ok = unsafe { OpenProcessToken(proc, TOKEN_QUERY, &mut token) };
+        unsafe { CloseHandle(proc) };
+        if ok == 0 {
+            bail!("OpenProcessToken(pid={pid}) failed: {}", unsafe { GetLastError() });
+        }
+        let server_sid = unsafe { token_user_sid(token) };
+        unsafe { CloseHandle(token) };
+        let server_sid = server_sid?;
+        if !is_trusted_sid(&server_sid, &current) {
+            bail!("신뢰할 수 없는 파이프 서버 소유자({server_sid}, pid={pid})입니다.");
+        }
+        Ok(())
+    }
+
+    fn process_name_for_pid(target_pid: u32) -> Option<String> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = None;
+        if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+            loop {
+                if entry.th32ProcessID == target_pid {
+                    let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                    found = Some(String::from_utf16_lossy(&entry.szExeFile[..len]));
+                    break;
+                }
+                if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snap) };
+        found
+    }
+
+    fn tcp_client_pid(peer: SocketAddr, local_port: u16) -> Option<u32> {
+        let peer_port_net = (peer.port().to_be() as u32) & 0xffff;
+        let local_port_net = (local_port.to_be() as u32) & 0xffff;
+        match peer.ip().to_canonical() {
+            IpAddr::V4(v4) => {
+                let peer_ip = u32::from_ne_bytes(v4.octets());
+                let mut size = 0u32;
+                let rc = unsafe {
+                    GetExtendedTcpTable(null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+                };
+                if rc != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+                    return None;
+                }
+                let words = (size as usize).div_ceil(std::mem::size_of::<usize>());
+                let mut buf = vec![0usize; words];
+                let rc = unsafe {
+                    GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+                };
+                if rc != ERROR_SUCCESS {
+                    return None;
+                }
+                let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
+                let count = table.dwNumEntries as usize;
+                let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count) };
+                rows.iter().find_map(|r: &MIB_TCPROW_OWNER_PID| {
+                    ((r.dwLocalAddr == peer_ip)
+                        && ((r.dwLocalPort & 0xffff) == peer_port_net)
+                        && ((r.dwRemotePort & 0xffff) == local_port_net))
+                        .then_some(r.dwOwningPid)
+                })
+            }
+            IpAddr::V6(v6) => {
+                let peer_ip = v6.octets();
+                let mut size = 0u32;
+                let rc = unsafe {
+                    GetExtendedTcpTable(null_mut(), &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+                };
+                if rc != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+                    return None;
+                }
+                let words = (size as usize).div_ceil(std::mem::size_of::<usize>());
+                let mut buf = vec![0usize; words];
+                let rc = unsafe {
+                    GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut size, 0, AF_INET6 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+                };
+                if rc != ERROR_SUCCESS {
+                    return None;
+                }
+                let table = unsafe { &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID) };
+                let count = table.dwNumEntries as usize;
+                let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count) };
+                rows.iter().find_map(|r: &MIB_TCP6ROW_OWNER_PID| {
+                    ((r.ucLocalAddr == peer_ip)
+                        && ((r.dwLocalPort & 0xffff) == peer_port_net)
+                        && ((r.dwRemotePort & 0xffff) == local_port_net))
+                        .then_some(r.dwOwningPid)
+                })
+            }
+        }
+    }
+
+    /// Returns true only when the loopback TCP peer belongs to a Session 0 `tailscaled.exe` service process.
+    /// Prevents interactive local Windows users from spoofing `Host` + `Tailscale-User-Login` against `/api/session`.
+    pub fn is_loopback_peer_tailscaled(peer: SocketAddr, local_port: u16) -> bool {
+        let Some(pid) = tcp_client_pid(peer, local_port) else {
+            return false;
+        };
+        let mut session_id = u32::MAX;
+        if unsafe { ProcessIdToSessionId(pid, &mut session_id) } == 0 || session_id != 0 {
+            return false;
+        }
+        process_name_for_pid(pid).is_some_and(|name| name.eq_ignore_ascii_case("tailscaled.exe"))
     }
 
     /// Atomically writes a file whose protected DACL grants access only to the current user SID.

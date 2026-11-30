@@ -69,6 +69,20 @@ pub fn release_port(port: u16) {
     RESERVED.lock().unwrap().remove(&port);
 }
 
+pub fn is_reserved(port: u16) -> bool {
+    RESERVED.lock().unwrap().contains(&port)
+}
+
+/// Whether Naru currently owns an active, error-free TCP forward for `port`.
+pub fn is_forwarded_tcp(port: u16) -> bool {
+    STATE
+        .lock()
+        .unwrap()
+        .forwards
+        .get(&(port, Proto::Tcp))
+        .is_some_and(|f| f.error.is_none() && !f.tasks.is_empty())
+}
+
 /// Whether `peer` is a host.docker.internal connection relayed from a container.
 pub fn is_relayed(peer: SocketAddr) -> bool {
     RELAYED.lock().unwrap().contains(&canonical(peer))
@@ -79,14 +93,18 @@ fn canonical(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
-/// The agent's list decides which Windows ports open; anything malformed is dropped.
+/// The agent's list decides which Windows ports open; anything malformed or reserved by Naru is dropped.
 pub fn valid_targets(items: &Value) -> Vec<(u16, Proto, String)> {
+    let reserved = RESERVED.lock().unwrap().clone();
     items
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|item| {
             let port = item["port"].as_u64().filter(|p| (1..65536).contains(p))? as u16;
+            if reserved.contains(&port) {
+                return None;
+            }
             let proto = match item["proto"].as_str() {
                 None | Some("tcp") => Proto::Tcp,
                 Some("udp") => Proto::Udp,
@@ -225,6 +243,9 @@ fn open_udp_loop(socket: Arc<UdpSocket>, target: String) -> JoinHandle<()> {
 }
 
 fn open(state: &mut State, port: u16, proto: Proto, target: String) {
+    if is_reserved(port) {
+        return;
+    }
     let mut forward = Forward { target: target.clone(), tasks: vec![], error: None };
     for host in WINDOWS_HOSTS {
         let target = target.clone();
@@ -250,6 +271,10 @@ fn open(state: &mut State, port: u16, proto: Proto, target: String) {
                         let message = format!("{host}:{port}/tcp {}", e.kind());
                         eprintln!("포트 전달 실패: {message}");
                         forward.error = Some(message);
+                        // If 127.0.0.1 is already held by another service (or Naru), never retain a partial [::1] bind.
+                        if host == "127.0.0.1" {
+                            break;
+                        }
                     }
                 }
             }
@@ -264,6 +289,9 @@ fn open(state: &mut State, port: u16, proto: Proto, target: String) {
                         let message = format!("{host}:{port}/udp {}", e.kind());
                         eprintln!("포트 전달 실패: {message}");
                         forward.error = Some(message);
+                        if host == "127.0.0.1" {
+                            break;
+                        }
                     }
                 }
             }
@@ -512,5 +540,17 @@ mod tests {
         assert!(!is_relayed("127.0.0.1:50124".parse().unwrap()));
         RELAYED.lock().unwrap().remove(&canonical(peer));
         assert!(!is_relayed(peer));
+    }
+
+    #[test]
+    fn reserved_ports_are_excluded_from_inbound_targets() {
+        reserve_port(49171);
+        let items = json!([
+            { "port": 49171, "proto": "tcp", "target": "127.0.0.1:49171" },
+            { "port": 18080, "proto": "tcp", "target": "127.0.0.1:18080" },
+        ]);
+        let valid = valid_targets(&items);
+        release_port(49171);
+        assert_eq!(valid, vec![(18080, Proto::Tcp, "127.0.0.1:18080".into())]);
     }
 }
