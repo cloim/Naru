@@ -174,7 +174,7 @@ Settings has six tabs:
 | CLI and registries | Windows CLI install, registry sign-in and sign-out |
 | Remote access | Tailscale host and allowed tailnet accounts |
 
-Stop the engine before changing the main engine, Kubernetes and proxy settings. Engine auto-start on server start and display settings can be saved while running. WSL resources change only CPU, memory and `autoMemoryReclaim` under `[wsl2]` in your `.wslconfig`, keep every other setting, and apply after WSL restarts.
+Stop the engine before changing the main engine, Kubernetes and proxy settings. Engine auto-start on server start and display settings can be saved while running. WSL resources change only CPU and memory under `[wsl2]` and `autoMemoryReclaim` under `[experimental]` in your `.wslconfig`, keep every other setting, and apply after WSL restarts.
 
 ## Windows CLI
 

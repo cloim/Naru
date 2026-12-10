@@ -807,8 +807,8 @@ export default {
   '공개 포트는 이 PC(localhost)에서만 열립니다. 외부 접속은 Tailscale을 사용해 주세요.':
     'Published ports open on this PC (localhost) only. Use Tailscale for external access.',
   'WSL 리소스 (.wslconfig)': 'WSL resources (.wslconfig)',
-  '사용자 폴더의 .wslconfig에서 [wsl2] CPU, 메모리와 메모리 회수 항목만 수정하고 나머지 설정은 보존합니다. 비워 두면 WSL 기본값을 사용합니다.':
-    'Updates only [wsl2] CPU, memory and autoMemoryReclaim in your .wslconfig and keeps all other settings. Leave blank for WSL defaults.',
+  '사용자 폴더의 .wslconfig에서 [wsl2]의 CPU와 메모리, [experimental]의 메모리 회수 항목만 수정하고 나머지 설정은 보존합니다. 비워 두면 WSL 기본값을 사용합니다.':
+    'Updates only CPU and memory under [wsl2] and autoMemoryReclaim under [experimental] in your .wslconfig and keeps all other settings. Leave blank for WSL defaults.',
   'CPU 코어 수 (최대 {0})': 'CPU cores (max {0})',
   '메모리 (GB)': 'Memory (GB)',
   '메모리 회수 (autoMemoryReclaim)': 'Memory reclaim (autoMemoryReclaim)',

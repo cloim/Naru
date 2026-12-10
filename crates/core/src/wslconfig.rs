@@ -1,5 +1,5 @@
-//! Reads and updates `%USERPROFILE%\.wslconfig` (`[wsl2]` processors, memory, autoMemoryReclaim)
-//! while preserving every other section, key and comment in the file.
+//! Reads and updates `%USERPROFILE%\.wslconfig` (`[wsl2]` processors and memory,
+//! `[experimental]` autoMemoryReclaim) while preserving every other section, key and comment.
 use crate::runner::{args, command, Opts};
 use crate::web::invalid;
 use anyhow::Result;
@@ -38,34 +38,51 @@ fn parse_memory_gb(raw: &str) -> Option<u32> {
     }
 }
 
+/// Section and key of each managed setting, as WSL reads them. WSL 2 only honours
+/// `autoMemoryReclaim` under `[experimental]`; it ignores the key under `[wsl2]`.
+const PROCESSORS: (&str, &str) = ("wsl2", "processors");
+const MEMORY: (&str, &str) = ("wsl2", "memory");
+const RECLAIM: (&str, &str) = ("experimental", "autoMemoryReclaim");
+
+/// Older Naru releases wrote `autoMemoryReclaim` under `[wsl2]`, where WSL ignores it.
+/// Saving removes that stray line so the file holds only the value WSL applies.
+fn is_stale(section: &str, key: &str) -> bool {
+    section.eq_ignore_ascii_case("wsl2") && key.eq_ignore_ascii_case(RECLAIM.1)
+}
+
+fn section_name(line: &str) -> Option<&str> {
+    (line.starts_with('[') && line.ends_with(']')).then(|| line[1..line.len() - 1].trim())
+}
+
+fn is_comment(line: &str) -> bool {
+    line.starts_with('#') || line.starts_with(';')
+}
+
 pub fn parse(text: &str) -> WslConfig {
     let mut cfg = WslConfig::default();
-    let mut in_wsl2 = false;
+    let mut section = String::new();
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        if line.is_empty() || is_comment(line) {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_wsl2 = line[1..line.len() - 1].trim().eq_ignore_ascii_case("wsl2");
-            continue;
-        }
-        if !in_wsl2 {
+        if let Some(name) = section_name(line) {
+            section = name.to_ascii_lowercase();
             continue;
         }
         let Some((k, v)) = line.split_once('=') else { continue };
-        let key = k.trim().to_ascii_lowercase();
+        let key = k.trim();
         let val = v.trim();
-        match key.as_str() {
-            "processors" => cfg.processors = val.parse::<u32>().ok().filter(|n| *n > 0),
-            "memory" => cfg.memory_gb = parse_memory_gb(val),
-            "automemoryreclaim" => {
-                let lower = val.to_ascii_lowercase();
-                if matches!(lower.as_str(), "gradual" | "dropcache" | "disabled") {
-                    cfg.auto_memory_reclaim = Some(lower);
-                }
+        let is = |(sec, name): (&str, &str)| section == sec && key.eq_ignore_ascii_case(name);
+        if is(PROCESSORS) {
+            cfg.processors = val.parse::<u32>().ok().filter(|n| *n > 0);
+        } else if is(MEMORY) {
+            cfg.memory_gb = parse_memory_gb(val);
+        } else if is(RECLAIM) {
+            let lower = val.to_ascii_lowercase();
+            if matches!(lower.as_str(), "gradual" | "dropcache" | "disabled") {
+                cfg.auto_memory_reclaim = Some(lower);
             }
-            _ => {}
         }
     }
     cfg
@@ -91,28 +108,32 @@ pub fn validate(cfg: &WslConfig) -> Result<()> {
     Ok(())
 }
 
-/// Updates only `processors`, `memory`, and `autoMemoryReclaim` under `[wsl2]`.
-/// All other sections, keys, and comments are preserved verbatim.
+/// Updates only `processors` and `memory` under `[wsl2]` and `autoMemoryReclaim` under
+/// `[experimental]`, creating either section when needed. All other sections, keys, and
+/// comments are preserved verbatim.
 pub fn update_text(existing: &str, cfg: &WslConfig) -> String {
-    let wanted: [(&str, Option<String>); 3] = [
-        ("processors", cfg.processors.map(|n| n.to_string())),
-        ("memory", cfg.memory_gb.map(|n| format!("{n}GB"))),
-        (
-            "autoMemoryReclaim",
-            cfg.auto_memory_reclaim.as_deref().filter(|s| !s.is_empty()).map(str::to_string),
-        ),
+    let wanted: [((&str, &str), Option<String>); 3] = [
+        (PROCESSORS, cfg.processors.map(|n| n.to_string())),
+        (MEMORY, cfg.memory_gb.map(|n| format!("{n}GB"))),
+        (RECLAIM, cfg.auto_memory_reclaim.as_deref().filter(|s| !s.is_empty()).map(str::to_string)),
     ];
 
     let mut out: Vec<String> = Vec::new();
-    let mut in_wsl2 = false;
-    let mut saw_wsl2 = false;
+    let mut section = String::new();
     let mut written = [false; 3];
 
-    let flush_missing = |out: &mut Vec<String>, written: &mut [bool; 3]| {
-        for (i, (key, val)) in wanted.iter().enumerate() {
-            if !written[i] {
+    // Adds the settings of `section` that were not in the file, after the section's last
+    // non-blank line so the blank line before the next header stays where it was.
+    let flush = |out: &mut Vec<String>, written: &mut [bool; 3], section: &str| {
+        let mut at = out.len();
+        while at > 0 && out[at - 1].trim().is_empty() {
+            at -= 1;
+        }
+        for (i, ((sec, key), val)) in wanted.iter().enumerate() {
+            if *sec == section && !written[i] {
                 if let Some(v) = val {
-                    out.push(format!("{key}={v}"));
+                    out.insert(at, format!("{key}={v}"));
+                    at += 1;
                 }
                 written[i] = true;
             }
@@ -121,40 +142,46 @@ pub fn update_text(existing: &str, cfg: &WslConfig) -> String {
 
     for raw_line in existing.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_wsl2 {
-                flush_missing(&mut out, &mut written);
-            }
-            in_wsl2 = trimmed[1..trimmed.len() - 1].trim().eq_ignore_ascii_case("wsl2");
-            if in_wsl2 {
-                saw_wsl2 = true;
-            }
+        if let Some(name) = section_name(trimmed) {
+            flush(&mut out, &mut written, &section);
+            section = name.to_ascii_lowercase();
             out.push(raw_line.to_string());
             continue;
         }
-        if in_wsl2 && !trimmed.starts_with('#') && !trimmed.starts_with(';') {
+        if !is_comment(trimmed) {
             if let Some((k, _)) = trimmed.split_once('=') {
-                let key_lower = k.trim().to_ascii_lowercase();
-                if let Some(idx) = wanted.iter().position(|(name, _)| name.eq_ignore_ascii_case(&key_lower)) {
-                    if let Some(v) = &wanted[idx].1 {
-                        out.push(format!("{}={v}", wanted[idx].0));
+                let key = k.trim();
+                if is_stale(&section, key) {
+                    continue;
+                }
+                let found = wanted
+                    .iter()
+                    .position(|((sec, name), _)| *sec == section && name.eq_ignore_ascii_case(key));
+                if let Some(idx) = found {
+                    if !written[idx] {
+                        if let Some(v) = &wanted[idx].1 {
+                            out.push(format!("{}={v}", wanted[idx].0 .1));
+                        }
+                        written[idx] = true;
                     }
-                    written[idx] = true;
                     continue;
                 }
             }
         }
         out.push(raw_line.to_string());
     }
+    flush(&mut out, &mut written, &section);
 
-    if in_wsl2 {
-        flush_missing(&mut out, &mut written);
-    } else if !saw_wsl2 && wanted.iter().any(|(_, v)| v.is_some()) {
-        if !out.is_empty() && !out.last().unwrap().is_empty() {
-            out.push(String::new());
+    // Sections the file did not have yet, in the order WSL documents them.
+    for sec in ["wsl2", "experimental"] {
+        let missing = wanted.iter().enumerate().any(|(i, ((s, _), v))| *s == sec && !written[i] && v.is_some());
+        if missing {
+            if out.last().is_some_and(|l| !l.trim().is_empty()) {
+                out.push(String::new());
+            }
+            out.push(format!("[{sec}]"));
+            flush(&mut out, &mut written, sec);
         }
-        out.push("[wsl2]".to_string());
-        flush_missing(&mut out, &mut written);
     }
 
     if out.is_empty() {
@@ -222,7 +249,37 @@ mod tests {
     fn creates_wsl2_section_when_missing() {
         let cfg = WslConfig { processors: Some(4), memory_gb: Some(12), auto_memory_reclaim: Some("dropcache".into()) };
         let updated = update_text("", &cfg);
-        assert!(updated.starts_with("[wsl2]\r\n"));
+        assert_eq!(updated, "[wsl2]\r\nprocessors=4\r\nmemory=12GB\r\n\r\n[experimental]\r\nautoMemoryReclaim=dropcache\r\n");
         assert_eq!(parse(&updated), cfg);
+    }
+
+    #[test]
+    fn reads_reclaim_only_from_experimental_section() {
+        let text = "[wsl2]\nmemory=48GB\n\n[experimental]\nautoMemoryReclaim=gradual\n";
+        assert_eq!(
+            parse(text),
+            WslConfig { processors: None, memory_gb: Some(48), auto_memory_reclaim: Some("gradual".into()) }
+        );
+        // WSL ignores the key under [wsl2], so Naru must not report it as applied.
+        assert_eq!(parse("[wsl2]\nautoMemoryReclaim=gradual\n").auto_memory_reclaim, None);
+    }
+
+    #[test]
+    fn writes_reclaim_into_existing_experimental_section_and_drops_stale_wsl2_key() {
+        let initial = "[wsl2]\nmemory=48GB\nautoMemoryReclaim=gradual\n\n[experimental]\nsparseVhd=true\n";
+        let cfg = WslConfig { processors: None, memory_gb: Some(32), auto_memory_reclaim: Some("dropcache".into()) };
+        let updated = update_text(initial, &cfg);
+        assert_eq!(
+            updated,
+            "[wsl2]\r\nmemory=32GB\r\n\r\n[experimental]\r\nsparseVhd=true\r\nautoMemoryReclaim=dropcache\r\n"
+        );
+        assert_eq!(parse(&updated), cfg);
+    }
+
+    #[test]
+    fn clearing_reclaim_removes_it_and_keeps_other_experimental_keys() {
+        let initial = "[wsl2]\nmemory=48GB\n\n[experimental]\nautoMemoryReclaim=gradual\nsparseVhd=true\n";
+        let cfg = WslConfig { processors: None, memory_gb: Some(48), auto_memory_reclaim: None };
+        assert_eq!(update_text(initial, &cfg), "[wsl2]\r\nmemory=48GB\r\n\r\n[experimental]\r\nsparseVhd=true\r\n");
     }
 }

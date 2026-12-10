@@ -499,7 +499,7 @@ function WslResources() {
       <h3>{t('WSL 리소스 (.wslconfig)')}</h3>
       <p className={cn(tw.groupText, 'mb-3 leading-[1.6]')}>
         {t(
-          '사용자 폴더의 .wslconfig에서 [wsl2] CPU, 메모리와 메모리 회수 항목만 수정하고 나머지 설정은 보존합니다. 비워 두면 WSL 기본값을 사용합니다.',
+          '사용자 폴더의 .wslconfig에서 [wsl2]의 CPU와 메모리, [experimental]의 메모리 회수 항목만 수정하고 나머지 설정은 보존합니다. 비워 두면 WSL 기본값을 사용합니다.',
         )}
       </p>
       <div className={tw.formRow}>

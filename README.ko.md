@@ -174,7 +174,7 @@ Kubernetes 화면에서 로컬 k3s를 시작하고 리소스를 종류와 네임
 | CLI와 레지스트리 | Windows CLI 설치, 레지스트리 로그인과 로그아웃 |
 | 원격 접속 | Tailscale 호스트와 허용할 tailnet 계정 |
 
-엔진, Kubernetes와 프록시의 주요 설정은 엔진을 종료한 뒤 변경해 주세요. 서버 시작 시 엔진 자동 시작과 화면 설정은 실행 중에도 저장할 수 있습니다. WSL 리소스는 사용자 폴더의 `.wslconfig`에서 `[wsl2]`의 CPU, 메모리와 `autoMemoryReclaim` 항목만 바꾸고 나머지 설정은 보존하며, WSL을 다시 시작해야 적용됩니다.
+엔진, Kubernetes와 프록시의 주요 설정은 엔진을 종료한 뒤 변경해 주세요. 서버 시작 시 엔진 자동 시작과 화면 설정은 실행 중에도 저장할 수 있습니다. WSL 리소스는 사용자 폴더의 `.wslconfig`에서 `[wsl2]`의 CPU와 메모리, `[experimental]`의 `autoMemoryReclaim` 항목만 바꾸고 나머지 설정은 보존하며, WSL을 다시 시작해야 적용됩니다.
 
 ## Windows CLI 연결
 
