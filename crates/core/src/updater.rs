@@ -169,12 +169,15 @@ pub async fn download_update(info: &ReleaseInfo) -> Result<PathBuf> {
 }
 
 /// Launches the downloaded installer detached from this process.
+/// `/UPDATE` installs over the current version instead of running its uninstaller first, which would
+/// delete the login start entry from the Run key and drop the shortcuts.
 pub fn launch_installer(installer_path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // CREATE_NEW_PROCESS_GROUP (0x200) | DETACHED_PROCESS (0x08)
         std::process::Command::new(installer_path)
+            .arg("/UPDATE")
             .creation_flags(0x00000200 | 0x00000008)
             .spawn()
             .with_context(|| format!("설치 파일 실행 실패: {}", installer_path.display()))?;

@@ -212,6 +212,10 @@ fn main() {
                 quit: Box::new(move || quit.exit(0)),
                 executable: std::env::current_exe()?,
             });
+            // An installer that uninstalled the previous version first removed the login start entry.
+            tauri::async_runtime::spawn(async {
+                let _ = onboarding::restore_launch().await;
+            });
             let failed = handle.clone();
             let token = session_token().to_string();
             tauri::async_runtime::spawn(async move {

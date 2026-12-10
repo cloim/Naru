@@ -182,10 +182,30 @@ async fn validate_port(raw: &Value) -> Result<u16> {
     Ok(port)
 }
 
+fn launch_value(shell: &Shell) -> String {
+    format!("\"{}\" --background", shell.executable.display())
+}
+
+/// Puts the login start entry back when app.json still asks for it: an installer run without `/UPDATE`
+/// (a manual reinstall, or an update from an older Naru) uninstalls first and deletes the Run value,
+/// and a new install folder leaves it pointing at an executable that is gone.
+pub async fn restore_launch() -> Result<()> {
+    let Some(shell) = SHELL.get() else { return Ok(()) };
+    if !app_config().launch_at_login {
+        return Ok(());
+    }
+    let out = run("reg.exe", &args(["query", RUN_KEY, "/v", "Naru"]), Opts::timeout(10)).await?;
+    let current = out.code == Some(0) && out.stdout.to_lowercase().contains(&launch_value(shell).to_lowercase());
+    if !current {
+        set_launch(true).await?;
+    }
+    Ok(())
+}
+
 async fn set_launch(enabled: bool) -> Result<()> {
     let shell = SHELL.get().ok_or_else(|| invalid("설치된 Naru 앱에서만 로그인 시 자동 시작을 설정할 수 있습니다."))?;
     if enabled {
-        let value = format!("\"{}\" --background", shell.executable.display());
+        let value = launch_value(shell);
         command("reg.exe", &args(["add", RUN_KEY, "/v", "Naru", "/t", "REG_SZ", "/d", &value, "/f"]), Opts::timeout(10)).await?;
     } else if launch_registered().await {
         command("reg.exe", &args(["delete", RUN_KEY, "/v", "Naru", "/f"]), Opts::timeout(10)).await?;
