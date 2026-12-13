@@ -162,19 +162,11 @@ fn sandbox(root: &str) -> Result<(), String> {
         let remount = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_NODEV | libc::MS_NOSUID;
         check(libc::mount(none, rootc.as_ptr(), none, remount, std::ptr::null()) as _, "remount root")?;
         // Bind-mount only /usr/lib/wsl read-only inside the container root so ldconfig can index WSL CUDA libs.
-        let wsl_src = c("/usr/lib/wsl");
-        let wsl_dst_str = format!("{}/usr/lib/wsl", root.trim_end_matches('/'));
-        if std::path::Path::new("/usr/lib/wsl").is_dir() && std::path::Path::new(&wsl_dst_str).is_dir() {
-            let wsl_dst = c(&wsl_dst_str);
-            if libc::mount(wsl_src.as_ptr(), wsl_dst.as_ptr(), none, libc::MS_BIND, std::ptr::null()) == 0 {
-                let _ = libc::mount(
-                    none,
-                    wsl_dst.as_ptr(),
-                    none,
-                    libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
-                    std::ptr::null(),
-                );
-            }
+        // WSL mounts /usr/lib/wsl/lib separately, so a non-recursive bind of /usr/lib/wsl shows it empty;
+        // bind the library directory too, each read-only, instead of a recursive bind that would leave it writable.
+        let root_trim = root.trim_end_matches('/');
+        if bind_read_only("/usr/lib/wsl", &format!("{root_trim}/usr/lib/wsl")) {
+            bind_read_only("/usr/lib/wsl/lib", &format!("{root_trim}/usr/lib/wsl/lib"));
         }
         check(libc::chdir(rootc.as_ptr()) as _, "chdir root")?;
         check(libc::syscall(libc::SYS_pivot_root, dot.as_ptr(), dot.as_ptr()), "pivot_root")?;
@@ -196,6 +188,27 @@ fn sandbox(root: &str) -> Result<(), String> {
     let envp = [std::ptr::null::<libc::c_char>()];
     unsafe { libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
     Err(format!("exec {ldconfig}: {}", std::io::Error::last_os_error()))
+}
+
+/// Non-recursive read-only bind of `src` onto an existing directory `dst`; false when it was not mounted.
+fn bind_read_only(src: &str, dst: &str) -> bool {
+    if !std::path::Path::new(src).is_dir() || !std::path::Path::new(dst).is_dir() {
+        return false;
+    }
+    let none = std::ptr::null::<libc::c_char>();
+    let (srcc, dstc) = (c(src), c(dst));
+    unsafe {
+        if libc::mount(srcc.as_ptr(), dstc.as_ptr(), none, libc::MS_BIND, std::ptr::null()) != 0 {
+            return false;
+        }
+        let remount = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID;
+        if libc::mount(none, dstc.as_ptr(), none, remount, std::ptr::null()) != 0 {
+            // Never leave a writable view of the host libraries to the image's ldconfig.
+            libc::umount2(dstc.as_ptr(), libc::MNT_DETACH);
+            return false;
+        }
+    }
+    true
 }
 
 fn is_executable(path: &str) -> bool {

@@ -19,6 +19,14 @@ if [ ! -c /dev/dxg ] || [ ! -e /usr/lib/wsl/lib/libcuda.so.1 ]; then
   exit 0
 fi
 mkdir -p /etc/cdi
+wsl_mounts=''
+for dir in lib drivers; do
+  [ -d "/usr/lib/wsl/$dir" ] || continue
+  wsl_mounts="$wsl_mounts
+    - hostPath: /usr/lib/wsl/$dir
+      containerPath: /usr/lib/wsl/$dir
+      options: [ro, nosuid, nodev, bind]"
+done
 smi=''
 if [ -e /usr/lib/wsl/lib/nvidia-smi ]; then
   smi='
@@ -40,9 +48,10 @@ devices:
         - path: /dev/dxg
 containerEdits:
   mounts:
+    # WSL mounts lib and drivers separately, and ro on an rbind covers only the top mount; bind each read-only.
     - hostPath: /usr/lib/wsl
       containerPath: /usr/lib/wsl
-      options: [ro, nosuid, nodev, rbind]$smi
+      options: [ro, nosuid, nodev, bind]$wsl_mounts$smi
   hooks:
     - hookName: createContainer
       path: $self
