@@ -395,18 +395,19 @@ async fn delete_volume_file(Path(id): Path<String>, Query(q): Query<HashMap<Stri
     ok()
 }
 
-fn tar_child(extra: &[&str]) -> Result<tokio::process::Child> {
+fn tar_child(extra: &[&str]) -> Result<crate::runner::TreeChild> {
     crate::runner::assert_distro_available()?;
     let mut a = args(["--distribution", DISTRO, "--user", "root", "--exec", "tar"]);
     a.extend(extra.iter().map(|s| s.to_string()));
-    Ok(hidden("wsl.exe").args(a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?)
+    let spawned = hidden("wsl.exe").args(a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    Ok(crate::runner::TreeChild::new(spawned, Duration::from_millis(500)))
 }
 
 async fn export_volume(Path(id): Path<String>) -> Result<Response, AppError> {
     let (mountpoint, _) = volume_path(&id, "/").await?;
     let mut child = tar_child(&["-czf", "-", "-C", &mountpoint, "."])?;
-    let stdout = child.stdout.take().unwrap();
-    // The child lives as long as the download stream.
+    let stdout = child.take_stdout().ok_or_else(|| anyhow!("볼륨 내보내기 stdout 파이프를 열 수 없습니다."))?;
+    // The child lives as long as the download stream; dropping either closes stdout then reaps the WSL tree.
     let stream = tokio_util::io::ReaderStream::new(stdout);
     let body = Body::from_stream(futures_util::StreamExt::map(stream, move |chunk| {
         let _keep = &child;
@@ -434,7 +435,7 @@ async fn import_volume(Path(id): Path<String>, body: axum::body::Bytes) -> ApiRe
         return Err(invalid("볼륨 내부에 심볼릭 링크가 있어 안전하게 복원할 수 없습니다.").into());
     }
     let mut child = tar_child(&["-xozf", "-", "-C", &mountpoint])?;
-    let mut stdin = child.stdin.take().unwrap();
+    let mut stdin = child.take_stdin().ok_or_else(|| anyhow!("볼륨 복원 stdin 파이프를 열 수 없습니다."))?;
     tokio::io::AsyncWriteExt::write_all(&mut stdin, &body).await?;
     drop(stdin);
     let status = child.wait().await?;

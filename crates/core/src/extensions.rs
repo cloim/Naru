@@ -584,7 +584,7 @@ async fn exec(ext: &Value, streaming: bool, rpc_args: &[Value]) -> Result<Respon
             // The page left: stop the command instead of letting it run on.
             _ = tx.closed() => {
                 let p = pid.load(std::sync::atomic::Ordering::SeqCst);
-                if p != 0 { crate::runner::kill_tree(p); }
+                if p != 0 { crate::runner::kill_tree_async(p).await; }
             }
         }
     });

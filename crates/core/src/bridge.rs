@@ -4,7 +4,7 @@
 use crate::context::Target;
 use crate::engine::engine_stream;
 use crate::paths::{add_warnings, apply, check_create, create_rewriter, rewrite_build_url};
-use crate::runner::{args, hidden, kill_tree};
+use crate::runner::{args, hidden, TreeChild};
 use crate::runtime::require_ready;
 use crate::state::{container_proxy_config, settings, DISTRO};
 use anyhow::Result;
@@ -314,21 +314,20 @@ pub fn start_kubernetes_bridge(port: u16) -> KubernetesBridge {
                 if require_ready().await.is_err() {
                     return;
                 }
-                let child = hidden("wsl.exe")
+                let spawned = hidden("wsl.exe")
                     .args(args(["-d", DISTRO, "-u", "root", "--exec", "socat", "-", &format!("TCP:127.0.0.1:{port}")]))
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
-                    .kill_on_drop(true)
                     .spawn();
-                let Ok(mut child) = child else { return };
-                let pid = child.id();
-                let mut stdio = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
+                let Ok(spawned) = spawned else { return };
+                let mut child = TreeChild::new(spawned, Duration::from_millis(500));
+                let (Some(stdout), Some(stdin)) = (child.take_stdout(), child.take_stdin()) else { return };
+                let mut stdio = tokio::io::join(stdout, stdin);
                 let mut socket = socket;
                 let _ = tokio::io::copy_bidirectional(&mut socket, &mut stdio).await;
-                if let Some(pid) = pid {
-                    kill_tree(pid);
-                }
+                drop(stdio);
+                drop(child);
             });
         }
     });

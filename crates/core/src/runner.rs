@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 /// Receives each output chunk; `true` marks stderr.
@@ -162,13 +162,14 @@ pub async fn powershell(name: &str, opts: Opts) -> Result<String> {
     command("powershell.exe", &all, opts).await
 }
 
-/// Stops a process and its children. Windows needs taskkill for the tree; wsl.exe leaves no orphans then.
+/// Stops a process and its children without waiting for taskkill to complete.
 pub fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
         let _ = system_command("taskkill.exe")
             .args(["/pid", &pid.to_string(), "/T", "/F"])
             .creation_flags_no_window()
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
@@ -176,6 +177,149 @@ pub fn kill_tree(pid: u32) {
     #[cfg(not(windows))]
     {
         let _ = std::process::Command::new("kill").arg(pid.to_string()).spawn();
+    }
+}
+
+/// Stops a process tree and waits until taskkill finishes so the root PID stays valid while
+/// Windows walks its descendants (outer wsl.exe -> inner wsl.exe -> wslhost.exe).
+pub fn kill_tree_sync(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = system_command("taskkill.exe")
+            .args(["/pid", &pid.to_string(), "/T", "/F"])
+            .creation_flags_no_window()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    }
+}
+
+/// Async counterpart of [`kill_tree_sync`] for Tokio tasks.
+pub async fn kill_tree_async(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = hidden("taskkill.exe")
+            .args(["/pid", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill").arg(pid.to_string()).status().await;
+    }
+}
+
+/// Owns a spawned child process without Tokio's `kill_on_drop(true)`.
+///
+/// On Windows, `wsl.exe` spawns a child `wsl.exe` and `wslhost.exe` (which holds a WSL `Relay`).
+/// Terminating only the outer `wsl.exe` via `kill_on_drop(true)` races ahead of `taskkill /T`,
+/// leaving orphaned `wslhost.exe`, `conhost.exe`, and WSL `Relay` processes behind.
+/// `TreeChild` waits up to `grace` for graceful EOF exit and otherwise tears down the entire
+/// process tree before the root handle is terminated.
+pub struct TreeChild {
+    child: Option<Child>,
+    grace: Duration,
+}
+
+impl TreeChild {
+    pub fn new(child: Child, grace: Duration) -> Self {
+        Self { child: Some(child), grace }
+    }
+
+    pub fn id(&self) -> Option<u32> {
+        self.child.as_ref().and_then(Child::id)
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.as_mut().and_then(|c| c.stdin.take())
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.as_mut().and_then(|c| c.stdout.take())
+    }
+
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.as_mut().and_then(|c| c.stderr.take())
+    }
+
+    /// Waits for normal exit; if the future is cancelled before completion, `Drop` still reaps the tree.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "child already reaped"));
+        };
+        let status = child.wait().await?;
+        self.child = None;
+        Ok(status)
+    }
+
+    /// Waits up to `grace` for graceful exit, then kills the full process tree and reaps the child.
+    pub async fn shutdown(&mut self) {
+        let Some(child) = self.child.as_mut() else { return };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            self.child = None;
+            return;
+        }
+        if !self.grace.is_zero() && matches!(tokio::time::timeout(self.grace, child.wait()).await, Ok(Ok(_))) {
+            self.child = None;
+            return;
+        }
+        if let Some(pid) = child.id() {
+            kill_tree_async(pid).await;
+        }
+        let _ = child.wait().await;
+        self.child = None;
+    }
+
+    /// Immediately kills the full process tree and reaps the child.
+    pub async fn kill_and_wait(&mut self) {
+        let Some(child) = self.child.as_mut() else { return };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            self.child = None;
+            return;
+        }
+        if let Some(pid) = child.id() {
+            kill_tree_async(pid).await;
+        }
+        let _ = child.wait().await;
+        self.child = None;
+    }
+}
+
+impl Drop for TreeChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            reap_child(child, self.grace);
+        }
+    }
+}
+
+fn reap_child(mut child: Child, grace: Duration) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if !grace.is_zero() && matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_))) {
+                return;
+            }
+            if let Some(pid) = child.id() {
+                kill_tree_async(pid).await;
+            }
+            let _ = child.wait().await;
+        });
+    } else {
+        if let Some(pid) = child.id() {
+            kill_tree_sync(pid);
+        }
+        let _ = child.start_kill();
     }
 }
 
@@ -207,18 +351,20 @@ pub async fn run(exe: &str, args: &[String], opts: Opts) -> Result<Output> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("WSL_UTF8", "1")
-        .kill_on_drop(true);
+        .env("WSL_UTF8", "1");
     cmd.current_dir(opts.cwd.clone().unwrap_or_else(|| crate::state::root().to_path_buf()));
     for (k, v) in &opts.env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().map_err(|e| anyhow!("{} 실행 실패: {e}", tool_name(exe)))?;
+    let mut child = TreeChild::new(
+        cmd.spawn().map_err(|e| anyhow!("{} 실행 실패: {e}", tool_name(exe)))?,
+        Duration::ZERO,
+    );
     let pid = child.id().unwrap_or(0);
     if let Some(on_spawn) = &opts.on_spawn {
         on_spawn(pid);
     }
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut stdin = child.take_stdin().ok_or_else(|| anyhow!("{} 표준 입력 파이프를 열 수 없습니다.", tool_name(exe)))?;
     let input = opts.input.clone();
     tokio::spawn(async move {
         if let Some(input) = input {
@@ -265,8 +411,10 @@ pub async fn run(exe: &str, args: &[String], opts: Opts) -> Result<Output> {
             }
         }
     };
-    let out = pump(Box::new(child.stdout.take().expect("piped stdout")), false);
-    let err = pump(Box::new(child.stderr.take().expect("piped stderr")), true);
+    let stdout = child.take_stdout().ok_or_else(|| anyhow!("{} 표준 출력 파이프를 열 수 없습니다.", tool_name(exe)))?;
+    let stderr = child.take_stderr().ok_or_else(|| anyhow!("{} 표준 오류 파이프를 열 수 없습니다.", tool_name(exe)))?;
+    let out = pump(Box::new(stdout), false);
+    let err = pump(Box::new(stderr), true);
     let finished = tokio::time::timeout(opts.timeout, async {
         tokio::join!(out, err);
         child.wait().await
@@ -275,15 +423,19 @@ pub async fn run(exe: &str, args: &[String], opts: Opts) -> Result<Output> {
     let status = match finished {
         Ok(status) => status?,
         Err(_) => {
-            kill_tree(pid);
+            child.kill_and_wait().await;
             bail!("명령 제한 시간 {}초 초과: {}", opts.timeout.as_secs(), tool_name(exe));
         }
     };
-    let s = shared.lock().unwrap();
-    if s.3 {
-        kill_tree(pid);
+    let overflowed = {
+        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.3
+    };
+    if overflowed {
+        child.kill_and_wait().await;
         bail!("출력 크기 제한을 초과했습니다.");
     }
+    let s = shared.lock().unwrap_or_else(|e| e.into_inner());
     Ok(Output { code: status.code(), stdout: clean(&s.0), stderr: clean(&s.1) })
 }
 
@@ -523,5 +675,44 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("제한 시간"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn tree_child_drop_reaps_descendants() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let script = "$c = Start-Process -FilePath cmd.exe -ArgumentList '/d /c ping -n 30 127.0.0.1 >nul' -WindowStyle Hidden -PassThru; [Console]::Out.WriteLine($c.Id); [Console]::Out.Flush(); Start-Sleep 30";
+        let spawned = hidden("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn powershell");
+        let mut child = TreeChild::new(spawned, Duration::ZERO);
+        let parent_pid = child.id().expect("parent pid");
+        let stdout = child.take_stdout().expect("piped stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+            .await
+            .expect("timed out waiting for grandchild pid")
+            .expect("read grandchild pid");
+        let grandchild_pid: u32 = line.trim().parse().expect("numeric grandchild pid");
+        assert!(process_alive(parent_pid), "parent should be alive before drop");
+        assert!(process_alive(grandchild_pid), "grandchild should be alive before drop");
+
+        drop(reader);
+        drop(child);
+
+        for _ in 0..50 {
+            if !process_alive(parent_pid) && !process_alive(grandchild_pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!process_alive(parent_pid), "parent {parent_pid} should be terminated");
+        assert!(!process_alive(grandchild_pid), "grandchild {grandchild_pid} should be terminated");
     }
 }

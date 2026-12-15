@@ -6,7 +6,7 @@
 //! keep-alive, at most REMOTE_CONNECTIONS per endpoint; further requests wait for one instead of logging in.
 use crate::connections::{endpoint_key, endpoint_label, remote_command, ssh_args, ssh_output};
 use crate::context::{remote_target, target, Target};
-use crate::runner::{args, assert_distro_available, hidden, kill_tree, wsl, Opts};
+use crate::runner::{args, assert_distro_available, hidden, wsl, Opts, TreeChild};
 use crate::runtime::require_ready;
 use crate::ssh_gate::{self, Login};
 use crate::state::{settings, DISTRO};
@@ -26,7 +26,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -52,26 +52,20 @@ impl Stderr {
     }
 }
 
-/// A socket-like stream to the engine: socat to the Docker socket inside naru, or `docker system dial-stdio` over SSH.
+/// A socket-like stream to the engine: `docker system dial-stdio` inside naru or over SSH.
+/// Field order matters: `stdin` and `stdout` drop before `child` so EOF reaches the remote
+/// process before `TreeChild` waits briefly and reaps any remaining process tree.
 pub struct EngineStream {
-    child: Child,
-    stdout: ChildStdout,
     /// Taken on shutdown: closing the handle is how the engine learns our input ended (exec -i).
     stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    _child: TreeChild,
     stderr: Option<Arc<Stderr>>,
     _login: Option<Login>,
 }
 
 fn closed() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "engine input already closed")
-}
-
-impl Drop for EngineStream {
-    fn drop(&mut self) {
-        if let Some(pid) = self.child.id() {
-            kill_tree(pid);
-        }
-    }
 }
 
 impl AsyncRead for EngineStream {
@@ -122,31 +116,31 @@ pub fn engine_stream(profile: &Target) -> Result<EngineStream> {
             "system",
             "dial-stdio",
         ]);
-        let mut child = hidden("wsl.exe")
+        let spawned = hidden("wsl.exe")
             .args(&cmd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
             .spawn()
             .map_err(|e| anyhow!("엔진 연결 실패: {e}"))?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stdin = child.stdin.take().expect("piped stdin");
-        return Ok(EngineStream { child, stdout, stdin: Some(stdin), stderr: None, _login: None });
+        let mut child = TreeChild::new(spawned, Duration::from_millis(500));
+        let stdout = child.take_stdout().ok_or_else(|| anyhow!("엔진 연결 실패: stdout 파이프를 열 수 없습니다."))?;
+        let stdin = child.take_stdin().ok_or_else(|| anyhow!("엔진 연결 실패: stdin 파이프를 열 수 없습니다."))?;
+        return Ok(EngineStream { stdin: Some(stdin), stdout, _child: child, stderr: None, _login: None });
     }
     let gate = ssh_gate::endpoint(&endpoint_key(profile), &endpoint_label(profile));
     gate.admit()?;
-    let mut child = hidden("ssh.exe")
+    let spawned = hidden("ssh.exe")
         .args(ssh_args(profile, &args(["docker", "system", "dial-stdio"]))?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .map_err(|e| anyhow!("엔진 연결 실패: {e}"))?;
+    let mut child = TreeChild::new(spawned, Duration::from_millis(500));
     let login = gate.started();
     let stderr = Arc::new(Stderr::default());
-    let mut pipe = child.stderr.take().expect("piped stderr");
+    let mut pipe = child.take_stderr().ok_or_else(|| anyhow!("엔진 연결 실패: stderr 파이프를 열 수 없습니다."))?;
     let sink = stderr.clone();
     tokio::spawn(async move {
         let mut buf = [0u8; 1024];
@@ -158,9 +152,9 @@ pub fn engine_stream(profile: &Target) -> Result<EngineStream> {
         }
         sink.done.store(true, Ordering::SeqCst);
     });
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stdin = child.stdin.take().expect("piped stdin");
-    Ok(EngineStream { child, stdout, stdin: Some(stdin), stderr: Some(stderr), _login: Some(login) })
+    let stdout = child.take_stdout().ok_or_else(|| anyhow!("엔진 연결 실패: stdout 파이프를 열 수 없습니다."))?;
+    let stdin = child.take_stdin().ok_or_else(|| anyhow!("엔진 연결 실패: stdin 파이프를 열 수 없습니다."))?;
+    Ok(EngineStream { stdin: Some(stdin), stdout, _child: child, stderr: Some(stderr), _login: Some(login) })
 }
 
 type Sender = SendRequest<Full<Bytes>>;
@@ -1082,5 +1076,38 @@ mod tests {
         pool.close_remote();
         get(pool, &t, Duration::from_secs(5)).await.unwrap();
         assert_eq!(dials(&fake), 2);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires a running local naru WSL distribution"]
+    async fn real_local_engine_stream_drop_leaves_no_orphan_wslhost() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let count_orphans = || -> usize {
+            let script = "$all = Get-CimInstance Win32_Process; $ids = @{}; foreach ($p in $all) { $ids[$p.ProcessId] = $true }; ($all | Where-Object { $_.Name -ieq 'wslhost.exe' -and -not $ids.ContainsKey($_.ParentProcessId) }).Count";
+            let out = crate::runner::system_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .output()
+                .expect("query wslhost orphans");
+            String::from_utf8_lossy(&out.stdout).trim().parse().expect("orphan count")
+        };
+
+        let before = count_orphans();
+        let local = Target::local();
+        for _ in 0..5 {
+            let mut stream = engine_stream(&local).expect("open local EngineStream");
+            stream.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n").await.expect("write ping");
+            stream.flush().await.expect("flush ping");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read status line");
+            assert!(line.starts_with("HTTP/1.1 200"), "unexpected response: {line}");
+            // Drop immediately without draining the response body, reproducing the previous race.
+            drop(reader);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after = count_orphans();
+        assert_eq!(after, before, "orphan wslhost.exe count increased from {before} to {after}");
     }
 }

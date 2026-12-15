@@ -3,7 +3,7 @@
 use crate::context::{target, with_target, Target};
 use crate::engine::{docker, encode, engine_stream};
 use crate::jobs::IDENTIFIER;
-use crate::runner::{args, hidden, kill_tree, wsl, Opts};
+use crate::runner::{args, hidden, wsl, Opts, TreeChild};
 use crate::runtime::require_ready;
 use crate::state::{settings, DISTRO};
 use crate::web::{invalid, ApiResult};
@@ -172,16 +172,15 @@ async fn containerd(tx: &mut Tx, mut rx: Rx, ticket: &Ticket) -> Result<()> {
         "/usr/bin/nerdctl --address /run/naru/containerd.sock --namespace {} exec -it {} {}",
         ticket.namespace, ticket.id, ticket.shell
     );
-    let mut child = hidden("wsl.exe")
+    let spawned = hidden("wsl.exe")
         .args(args(["-d", DISTRO, "-u", "root", "--exec", "socat", "-", &format!("EXEC:{executable},pty,setsid,ctty,stderr,rawer,link={tty}")]))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
         .spawn()?;
-    let pid = child.id();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
+    let mut child = TreeChild::new(spawned, Duration::from_millis(500));
+    let mut stdout = child.take_stdout().ok_or_else(|| anyhow!("터미널 stdout 파이프를 열 수 없습니다."))?;
+    let mut stdin = child.take_stdin().ok_or_else(|| anyhow!("터미널 stdin 파이프를 열 수 없습니다."))?;
     tx.send(Message::Text(json!({ "type": "ready" }).to_string().into())).await?;
     let mut buf = vec![0u8; 16 * 1024];
     let result: Result<()> = async {
@@ -215,10 +214,8 @@ async fn containerd(tx: &mut Tx, mut rx: Rx, ticket: &Ticket) -> Result<()> {
     }
     .await;
     drop(stdin);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    if let Some(pid) = pid {
-        kill_tree(pid);
-    }
+    drop(stdout);
+    child.shutdown().await;
     let _ = wsl(&args(["rm", "-f", &tty]), Opts::default()).await;
     result
 }
