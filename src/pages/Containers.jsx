@@ -1227,12 +1227,17 @@ function Containers() {
             await job('containerAction', { ids, action: 'remove' });
           }
         }
-        if (projectsToRemove.length > 0) {
-          await Promise.allSettled(
-            projectsToRemove.map((p) =>
-              api(`/projects/${encodeURIComponent(p.name)}`, { method: 'DELETE' }),
-            ),
-          );
+        // 프로젝트 목록 파일을 고치는 요청이라 하나씩 보내고, 실패는 알린다.
+        const failed = [];
+        for (const p of projectsToRemove) {
+          try {
+            await api(`/projects/${encodeURIComponent(p.name)}`, { method: 'DELETE' });
+          } catch (e) {
+            failed.push(`${p.name}: ${e.message}`);
+          }
+        }
+        if (failed.length) {
+          notify?.(new Error(t('프로젝트 정리 실패') + '\n' + failed.join('\n')));
         }
       } catch (e) {
         notify?.(e);

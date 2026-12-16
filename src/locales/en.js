@@ -110,6 +110,7 @@ export default {
   '프로젝트 저장': 'Save project',
   '프로젝트 작업': 'Project operation',
   '프로젝트 삭제': 'Delete project',
+  '프로젝트 정리 실패': 'Failed to prune projects',
   '프로젝트 전체 잠금': 'Lock entire project',
   '프로젝트 전체 잠금 해제': 'Unlock entire project',
   '{0} 프로젝트 전체 잠금': 'Lock entire project {0}',

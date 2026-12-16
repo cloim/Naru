@@ -189,6 +189,15 @@ pub async fn list_projects(containers: &Value) -> Result<Vec<Project>> {
         }
     }
     if known != before {
+        // Apply only what this listing added to the file as it is now, so a record removed meanwhile stays removed.
+        let _guard = REGISTRY_LOCK.lock().await;
+        let mut current: BTreeMap<String, Known> = read_json(&registry, Some(BTreeMap::new())).await?;
+        for (name, k) in &known {
+            if before.get(name) != Some(k) {
+                current.insert(name.clone(), k.clone());
+            }
+        }
+        known = current;
         atomic_json(&registry, &known).await?;
     }
     // Records saved before paths were checked stay listed, but their files are never opened.
@@ -239,14 +248,29 @@ pub fn members(containers: &Value, name: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Serializes read-modify-write of the project registry: concurrent removals would otherwise
+/// each write back the others' records, so only one of several selected projects was removed.
+static REGISTRY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn drop_record(name: &str) -> Result<()> {
     let Scope {
         registry,
         managed_dir,
     } = scope();
+    drop_record_at(&registry, &managed_dir, name).await
+}
+
+async fn drop_record_at(registry: &Path, managed_dir: &Path, name: &str) -> Result<()> {
+    let _guard = REGISTRY_LOCK.lock().await;
     let mut known: BTreeMap<String, Known> = read_json(&registry, Some(BTreeMap::new())).await?;
     if known.get(name).is_some_and(|k| k.managed) {
-        let _ = tokio::fs::remove_dir_all(managed_dir.join(name)).await;
+        // A folder left behind is listed again as a project, so a failed removal is reported.
+        match tokio::fs::remove_dir_all(managed_dir.join(name)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                bail!("프로젝트 폴더를 삭제하지 못했습니다: {e}");
+            }
+            _ => {}
+        }
     }
     known.remove(name);
     atomic_json(&registry, &known).await
@@ -656,6 +680,27 @@ pub async fn compose(project: &Project, extra: &[String], log: &Log) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_project_removals_all_take_effect() {
+        let dir = std::env::temp_dir().join(format!("naru-registry-{}", uuid::Uuid::new_v4()));
+        let registry = dir.join("projects.json");
+        let managed_dir = dir.join("compose");
+        let names: Vec<String> = (0..8).map(|i| format!("empty-{i}")).collect();
+        let mut known: BTreeMap<String, Known> = names
+            .iter()
+            .map(|n| (n.clone(), Known { working_dir: "C:\\app".into(), config_files: vec![], env_files: vec![], managed: false }))
+            .collect();
+        known.insert("keep".into(), Known { working_dir: "C:\\keep".into(), config_files: vec![], env_files: vec![], managed: false });
+        atomic_json(&registry, &known).await.unwrap();
+        let removals = names.iter().map(|n| drop_record_at(&registry, &managed_dir, n));
+        for result in futures_util::future::join_all(removals).await {
+            result.unwrap();
+        }
+        let left: BTreeMap<String, Known> = read_json(&registry, None).await.unwrap();
+        assert_eq!(left.keys().collect::<Vec<_>>(), vec!["keep"], "every selected project is removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn compose_paths_must_be_local_or_remote_absolute() {
