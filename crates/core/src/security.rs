@@ -107,12 +107,10 @@ pub mod winacl {
         CreateFileW, MoveFileExW, WriteFile, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
         FILE_SHARE_NONE, MOVEFILE_REPLACE_EXISTING,
     };
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTSEnumerateProcessesW, WTSFreeMemory, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
+    };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -302,27 +300,27 @@ pub mod winacl {
         Ok(())
     }
 
-    fn process_name_for_pid(target_pid: u32) -> Option<String> {
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snap == INVALID_HANDLE_VALUE {
+    /// Session ID and image name of a process. Enumerates instead of opening the process: a standard user gets
+    /// ERROR_ACCESS_DENIED from ProcessIdToSessionId for SYSTEM services such as tailscaled.
+    fn process_session_and_name(target_pid: u32) -> Option<(u32, String)> {
+        let mut list: *mut WTS_PROCESS_INFOW = null_mut();
+        let mut count = 0u32;
+        // SAFETY: both out pointers are valid for the call; reserved is 0 and version is 1 as documented.
+        if unsafe { WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut list, &mut count) } == 0 || list.is_null() {
             return None;
         }
-        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut found = None;
-        if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
-            loop {
-                if entry.th32ProcessID == target_pid {
-                    let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                    found = Some(String::from_utf16_lossy(&entry.szExeFile[..len]));
-                    break;
-                }
-                if unsafe { Process32NextW(snap, &mut entry) } == 0 {
-                    break;
-                }
-            }
-        }
-        unsafe { CloseHandle(snap) };
+        // SAFETY: on success `list` points to `count` initialized entries until WTSFreeMemory below.
+        let entries = unsafe { std::slice::from_raw_parts(list, count as usize) };
+        let found = entries.iter().find(|p| p.ProcessId == target_pid && !p.pProcessName.is_null()).map(|p| {
+            // SAFETY: pProcessName is a NUL-terminated string in the same allocation, still live here.
+            let name = unsafe {
+                let len = (0..).take_while(|&i| *p.pProcessName.add(i) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(p.pProcessName, len))
+            };
+            (p.SessionId, name)
+        });
+        // SAFETY: `list` was allocated by WTSEnumerateProcessesW and is not used afterwards.
+        unsafe { WTSFreeMemory(list.cast()) };
         found
     }
 
@@ -393,11 +391,8 @@ pub mod winacl {
         let Some(pid) = tcp_client_pid(peer, local_port) else {
             return false;
         };
-        let mut session_id = u32::MAX;
-        if unsafe { ProcessIdToSessionId(pid, &mut session_id) } == 0 || session_id != 0 {
-            return false;
-        }
-        process_name_for_pid(pid).is_some_and(|name| name.eq_ignore_ascii_case("tailscaled.exe"))
+        process_session_and_name(pid)
+            .is_some_and(|(session, name)| session == 0 && name.eq_ignore_ascii_case("tailscaled.exe"))
     }
 
     /// Atomically writes a file whose protected DACL grants access only to the current user SID.
@@ -455,6 +450,28 @@ pub mod winacl {
             bail!("MoveFileExW failed: {err}");
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn system_process_session_is_readable_without_elevation() {
+            // PID 4 is always the SYSTEM-owned "System" process, which a standard user cannot open.
+            assert_eq!(process_session_and_name(4), Some((0, "System".into())));
+            assert_eq!(process_session_and_name(u32::MAX), None);
+        }
+
+        #[test]
+        fn ordinary_loopback_client_is_not_tailscaled() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (_server, peer) = listener.accept().unwrap();
+            assert_eq!(tcp_client_pid(peer, port), Some(std::process::id()));
+            assert!(!is_loopback_peer_tailscaled(peer, port));
+        }
     }
 }
 
