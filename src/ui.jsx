@@ -134,7 +134,7 @@ export const jobNames = {
   pruneNetworks: '미사용 네트워크 정리',
 };
 
-export const stateNames = { queued: '접수', running: '진행 중', succeeded: '완료', failed: '실패' };
+export const stateNames = { queued: '대기 중', running: '진행 중', succeeded: '완료', failed: '실패' };
 
 export function Button({ icon: Icon, children, primary, compact, className, ...props }) {
   return (

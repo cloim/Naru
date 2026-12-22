@@ -7,9 +7,11 @@ use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
+
+pub(crate) mod scheduler;
+pub use scheduler::start_scheduler;
 
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).unwrap()
@@ -169,7 +171,9 @@ pub fn validate_job(kind: &str, payload: &Value) -> Result<Value> {
         }
         "containerAction" => {
             let action = f.choice("action", &["start", "stop", "restart", "pause", "unpause", "remove"], None)?;
-            let ids = f.id_list("ids", &IDENTIFIER, 500)?;
+            let mut ids = f.id_list("ids", &IDENTIFIER, 500)?;
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| seen.insert(id.clone()));
             if !ids.is_empty() {
                 json!({ "ids": ids, "action": action })
             } else {
@@ -384,8 +388,12 @@ pub async fn job_list() -> Result<Vec<Value>> {
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.ends_with(".json") {
-            if let Ok(job) = read_json::<Value>(&entry.path(), None).await {
-                jobs.push(job);
+            // Never schedule around an unreadable reservation. Retention may
+            // concurrently remove a completed record, which is safe to skip.
+            match read_json::<Value>(&entry.path(), None).await {
+                Ok(job) => jobs.push(job),
+                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound) => return Err(e),
+                Err(_) => continue,
             }
         }
     }
@@ -468,9 +476,12 @@ pub async fn reconcile_jobs() -> Result<()> {
         if !active(&job) {
             continue;
         }
+        if scheduler::waiting(&job) {
+            continue;
+        }
         if job["state"] == "queued"
             && chrono::Utc::now().timestamp_millis()
-                - millis(job["createdAt"].as_str().unwrap_or(""))
+                - millis(job["dispatchedAt"].as_str().or(job["createdAt"].as_str()).unwrap_or(""))
                 < 30_000
         {
             continue;
@@ -484,6 +495,7 @@ pub async fn reconcile_jobs() -> Result<()> {
         let id = job["id"].as_str().unwrap_or_default().to_string();
         let file = jobs_dir().join(format!("{id}.json"));
         // The worker may have persisted success between the directory scan and liveness check.
+        let _guard = scheduler::queue_lock().await?;
         let latest: Value = read_json(&file, None).await?;
         if !active(&latest) || latest["pid"] != job["pid"] || latest["state"] != job["state"] {
             continue;
@@ -505,51 +517,31 @@ pub async fn reconcile_jobs() -> Result<()> {
     prune_jobs(chrono::Utc::now().timestamp_millis()).await
 }
 
-static SUBMITTING: AtomicBool = AtomicBool::new(false);
-
 pub async fn submit(kind: &str, input: &Value) -> Result<Value> {
     let payload = validate_job(kind, input)?;
     assert_job_target(kind)?;
-    if SUBMITTING.swap(true, Ordering::SeqCst) {
-        bail!("다른 작업을 접수 중입니다.");
+    let _guard = scheduler::queue_lock().await?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = jobs_dir();
+    tokio::fs::create_dir_all(&dir).await?;
+    let t = target();
+    let mut job = json!({
+        "id": id, "type": kind, "engineId": t.id, "engineScopeId": engine_key(), "target": t,
+        "state": "queued", "createdAt": now(), "scheduled": true,
+        "order": chrono::Utc::now().timestamp_micros(),
+    });
+    if kind == "containerAction" {
+        job["containerIds"] = if payload["ids"].is_array() {
+            payload["ids"].clone()
+        } else {
+            json!([payload["id"]])
+        };
+        job["action"] = payload["action"].clone();
     }
-    let result = async {
-        reconcile_jobs().await?;
-        if let Some(running) = job_list().await?.into_iter().find(active) {
-            bail!(
-                "진행 중인 작업이 있습니다: {}",
-                running["type"].as_str().unwrap_or_default()
-            );
-        }
-        let id = uuid::Uuid::new_v4().to_string();
-        let dir = jobs_dir();
-        let t = target();
-        let job = json!({
-            "id": id, "type": kind, "engineId": t.id, "engineScopeId": engine_key(), "target": t,
-            "state": "queued", "createdAt": now(),
-        });
-        atomic_json(&dir.join(format!("{id}.input.json.private")), &payload).await?;
-        atomic_json(&dir.join(format!("{id}.json")), &job).await?;
-        // Persist first; dispatch independently so the screen receives the durable job id immediately.
-        let record = job.clone();
-        tokio::spawn(async move {
-            let exe = std::env::current_exe()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let launch = detached(&exe, &["--worker".into(), id.clone()], None).await;
-            if let Err(e) = launch {
-                let mut failed = record;
-                failed["state"] = "failed".into();
-                failed["error"] = e.to_string().into();
-                failed["finishedAt"] = now().into();
-                let _ = atomic_json(&jobs_dir().join(format!("{id}.json")), &failed).await;
-            }
-        });
-        Ok(job)
-    }
-    .await;
-    SUBMITTING.store(false, Ordering::SeqCst);
-    result
+    atomic_json(&dir.join(format!("{id}.input.json.private")), &payload).await?;
+    atomic_json(&dir.join(format!("{id}.json")), &job).await?;
+    scheduler::WAKE.notify_one();
+    Ok(job)
 }
 
 #[cfg(test)]

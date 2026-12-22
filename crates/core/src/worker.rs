@@ -11,7 +11,7 @@ use crate::runner::{args, command, wsl, Log, Opts};
 use crate::runtime::{self, download, kubectl, require_ready, sha256};
 use crate::state::{atomic_json, data, read_json, save_settings, DISTRO};
 use crate::tools::{ensure_windows_tool, sync_cli_proxies, user_docker_config};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -47,6 +47,14 @@ pub async fn run_worker(id: &str) -> i32 {
             let _ = log_file.lock().unwrap().write_all(text.as_bytes());
         })
     };
+    // Claim the reservation once, including when a delayed launch races recovery.
+    let guard = match crate::jobs::scheduler::queue_lock().await {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     let mut job: Value = match read_json(&file, None).await {
         Ok(j) => j,
         Err(e) => {
@@ -62,17 +70,11 @@ pub async fn run_worker(id: &str) -> i32 {
         eprintln!("작업의 엔진 정보가 잘못되었습니다.");
         return 1;
     }
-    let lock_path = data().join("runtime.lock");
-    let mut locked = false;
+    if job["state"] != "queued" || !job["dispatchedAt"].is_string() {
+        eprintln!("작업 실행 예약이 없습니다.");
+        return 1;
+    }
     let result: Result<()> = with_target(target, async {
-        // One job at a time touches the runtime; create_new fails while another worker holds the lock.
-        let mut lock = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-            .map_err(|_| anyhow!("다른 작업이 런타임을 사용 중입니다."))?;
-        locked = true;
-        lock.write_all(std::process::id().to_string().as_bytes())?;
         let kind = job["type"].as_str().unwrap_or_default().to_string();
         assert_job_target(&kind)?;
         let p = validate_job(&kind, &read_json(&input_file, None).await?)?;
@@ -80,7 +82,9 @@ pub async fn run_worker(id: &str) -> i32 {
         job["pid"] = std::process::id().into();
         job["startedAt"] = now().into();
         atomic_json(&file, &job).await?;
-        execute(id, &kind, &p, &log).await
+        drop(guard);
+        let slots = job["slots"].as_u64().unwrap_or(1).clamp(1, 16) as usize;
+        execute(id, &kind, &p, &log, slots).await
     })
     .await;
     let code = match result {
@@ -99,9 +103,6 @@ pub async fn run_worker(id: &str) -> i32 {
     close_remote_connections();
     let _ = atomic_json(&file, &job).await;
     let _ = tokio::fs::remove_file(&input_file).await;
-    if locked {
-        let _ = tokio::fs::remove_file(&lock_path).await;
-    }
     code
 }
 
@@ -130,7 +131,7 @@ fn check_mount_source(source: &str) -> Result<()> {
     }
 }
 
-async fn execute(id: &str, kind: &str, p: &Value, log: &Log) -> Result<()> {
+async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Result<()> {
     let long = || Opts::timeout(15 * 60).log(log);
     match kind {
         "installRuntime" => runtime::install(log).await?,
@@ -186,9 +187,14 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log) -> Result<()> {
             if let Some(ids) = p["ids"].as_array().filter(|a| !a.is_empty()) {
                 let mut ok = 0usize;
                 let mut failed = 0usize;
-                for item in ids {
-                    let Some(cid) = item.as_str() else { continue };
-                    match engine::container_action(cid, action, log).await {
+                use futures_util::{stream, StreamExt};
+                let mut results = stream::iter(ids.iter().filter_map(Value::as_str))
+                    .map(|cid| async move {
+                        (cid, engine::container_action(cid, action, log).await)
+                    })
+                    .buffer_unordered(slots);
+                while let Some((cid, result)) = results.next().await {
+                    match result {
                         Ok(_) => ok += 1,
                         Err(e) => {
                             failed += 1;
@@ -197,8 +203,8 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log) -> Result<()> {
                     }
                 }
                 log(&format!("컨테이너 일괄 {action} 완료: 성공 {ok}개, 실패 {failed}개.\n"));
-                if ok == 0 && failed > 0 {
-                    bail!("선택한 컨테이너 작업을 완료하지 못했습니다.");
+                if failed > 0 {
+                    bail!("컨테이너 작업 성공 {ok}개, 실패 {failed}개. 로그를 확인해 주세요.");
                 }
             } else {
                 engine::container_action(s(p, "id"), action, log).await?;

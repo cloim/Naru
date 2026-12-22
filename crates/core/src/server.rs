@@ -582,9 +582,7 @@ async fn create_job(State(app): Shared, Json(body): Json<Value>) -> Result<Respo
         p @ Value::Object(_) => p.clone(),
         _ => return Err(invalid("작업 입력은 객체여야 합니다.").into()),
     };
-    let job = submit(kind, &payload).await.map_err(|e| {
-        if e.to_string().contains("진행 중인 작업") || e.to_string().contains("접수 중") { e } else { invalid(e.to_string()) }
-    })?;
+    let job = submit(kind, &payload).await.map_err(|e| invalid(e.to_string()))?;
     app.clear();
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
@@ -1068,23 +1066,7 @@ async fn recover() -> Result<()> {
     if let Err(e) = crate::security::winacl::harden_owner_only_dir(&data()) {
         eprintln!("데이터 폴더 ACL 적용 경고: {e}");
     }
-    for mut job in job_list().await? {
-        let active = matches!(job["state"].as_str(), Some("running" | "queued"));
-        let alive = job["pid"].as_u64().is_some_and(|pid| crate::runner::process_alive(pid as u32));
-        if active && !alive {
-            job["state"] = "failed".into();
-            job["error"] = "이전 작업 프로세스가 종료되었습니다.".into();
-            job["finishedAt"] = crate::jobs::now().into();
-            let id = job["id"].as_str().unwrap_or_default().to_string();
-            crate::state::atomic_json(&crate::jobs::jobs_dir().join(format!("{id}.json")), &job).await?;
-        }
-    }
-    let lock = data().join("runtime.lock");
-    if let Ok(text) = tokio::fs::read_to_string(&lock).await {
-        if !text.trim().parse::<u32>().is_ok_and(crate::runner::process_alive) {
-            let _ = tokio::fs::remove_file(&lock).await;
-        }
-    }
+    reconcile_jobs().await?;
     Ok(())
 }
 
@@ -1136,6 +1118,7 @@ pub async fn run_with_token(port: u16, token: String) -> Result<()> {
     crate::ports::reserve_port(port);
     crate::ports::reserve_port(port + 1);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    crate::jobs::start_scheduler();
     let listener_v6 = tokio::net::TcpListener::bind(("::1", port)).await.ok();
     let remote = app.remote.read().unwrap().as_ref().map(|r| format!(" | https://{}", r.host)).unwrap_or_default();
     println!("Naru http://127.0.0.1:{port} | {}{remote}", data().display());

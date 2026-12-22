@@ -150,6 +150,8 @@ pub struct Settings {
     pub proxy: Proxy,
     #[serde(default = "default_poll")]
     pub poll_seconds: u32,
+    #[serde(default = "default_parallelism")]
+    pub max_parallel_jobs: usize,
     /// Tell containers about changes made on Windows in the folders they bind (fswatch.rs).
     #[serde(default = "yes")]
     pub watch_windows_folders: bool,
@@ -173,6 +175,10 @@ fn default_k8s_port() -> u16 {
 fn default_no_proxy() -> String {
     "localhost,127.0.0.1,::1,.svc,.cluster.local".into()
 }
+fn default_parallelism() -> usize {
+    4
+}
+
 fn default_poll() -> u32 {
     5
 }
@@ -222,12 +228,15 @@ impl Settings {
         if !(3..=60).contains(&settings.poll_seconds) {
             bail!("자동 갱신 간격은 3초에서 60초 사이여야 합니다.");
         }
+        if !(1..=16).contains(&settings.max_parallel_jobs) {
+            bail!("동시 작업 수는 1에서 16 사이여야 합니다.");
+        }
         Ok(settings)
     }
 
     /// Only these change the screen or the next server start, so they can change while the engine runs.
     pub fn engine_changed(&self, next: &Settings) -> bool {
-        let strip = |s: &Settings| Settings { poll_seconds: 0, auto_start: false, watch_windows_folders: false, ..s.clone() };
+        let strip = |s: &Settings| Settings { max_parallel_jobs: 0, poll_seconds: 0, auto_start: false, watch_windows_folders: false, ..s.clone() };
         strip(self) != strip(next)
     }
 }
@@ -299,6 +308,8 @@ mod tests {
     fn settings_defaults_and_validation() {
         let s = Settings::parse(json!({})).unwrap();
         assert_eq!(s.connection, "managed");
+        assert_eq!(s.max_parallel_jobs, 4);
+        assert!(Settings::parse(json!({"maxParallelJobs": 17})).is_err());
         assert!(s.auto_start);
         assert_eq!(s.engine, "moby");
         assert_eq!(s.kubernetes.port, 6445);

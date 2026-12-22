@@ -701,11 +701,12 @@ function ProjectManage({ group, onClose, containers = [] }) {
 
 function Containers() {
   const locale = useLocale();
-  const { status, job, form, confirm, notify, busy } = useActions(),
+  const { status, job, form, confirm, notify, busy, containerJobs } = useActions(),
     data = useResource('containers'),
     qc = useQueryClient(),
     navigate = useNavigate();
   const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const selectionBusy = [...selectedIds].some((id) => containerJobs?.has(id));
   const projects = useData('projects', '/projects', {
     enabled: !!status?.ready,
     refetchInterval: (status?.pollSeconds || 5) * 1000,
@@ -1019,7 +1020,16 @@ function Containers() {
         width: 85,
         minWidth: 85,
         maxWidth: 95,
-        cellRenderer: ({ value }) => <Badge state={value} />,
+        cellRenderer: ({ value, data }) => {
+          const task = containerJobs?.get(data.Id);
+          return task ? (
+            <Badge state={task.state} tone="wait">
+              {task.state === 'queued' ? t('대기 중') : t('진행 중')}
+            </Badge>
+          ) : (
+            <Badge state={value} />
+          );
+        },
       },
       { field: 'Image', headerName: t('이미지'), width: 230, minWidth: 180, filterable: true },
       {
@@ -1114,19 +1124,20 @@ function Containers() {
         sortable: false,
         cellRenderer: ({ data: r }) => {
           const isLocked = isContainerLocked(locks, r);
+          const rowBusy = busy || containerJobs?.has(r.Id);
           return (
             <div className={tw.rowActions} onClick={(e) => e.stopPropagation()}>
               <IconButton
                 icon={isLocked ? Lock : Unlock}
                 label={isLocked ? t('정리 잠금 해제') : t('정리 잠금 설정')}
                 className={isLocked ? 'text-[#d97706] enabled:hover:text-[#b45309]' : ''}
-                disabled={busy}
+                disabled={rowBusy}
                 onClick={() => toggleLock(r)}
               />
               <IconButton
                 icon={r.State === 'running' ? Square : Play}
                 label={`${containerName(r)} ${r.State === 'running' ? t('중지') : t('시작')}`}
-                disabled={busy}
+                disabled={rowBusy}
                 onClick={() =>
                   job('containerAction', {
                     id: r.Id,
@@ -1150,14 +1161,14 @@ function Containers() {
                   {
                     icon: Copy,
                     label: t('설정 복제'),
-                    disabled: busy,
+                    disabled: rowBusy,
                     onClick: () => cloneContainer(r),
                   },
                   {
                     icon: Trash2,
                     label: t('삭제'),
                     danger: true,
-                    disabled: busy,
+                    disabled: rowBusy,
                     onClick: () =>
                       confirm(
                         t('컨테이너 삭제'),
@@ -1174,7 +1185,19 @@ function Containers() {
         },
       },
     ],
-    [locale, busy, job, confirm, navigate, selectedIds, candidates, remote, locks, toggleLock],
+    [
+      locale,
+      busy,
+      containerJobs,
+      job,
+      confirm,
+      navigate,
+      selectedIds,
+      candidates,
+      remote,
+      locks,
+      toggleLock,
+    ],
   );
   const cloneContainer = async (r) => {
     try {
@@ -1398,7 +1421,7 @@ function Containers() {
               <Button
                 compact
                 icon={Play}
-                disabled={busy}
+                disabled={busy || selectionBusy}
                 onClick={async () => {
                   const ids = Array.from(selectedIds);
                   if (ids.length) await job('containerAction', { ids, action: 'start' });
@@ -1410,7 +1433,7 @@ function Containers() {
               <Button
                 compact
                 icon={Square}
-                disabled={busy}
+                disabled={busy || selectionBusy}
                 onClick={async () => {
                   const ids = Array.from(selectedIds);
                   if (ids.length) await job('containerAction', { ids, action: 'stop' });
@@ -1422,7 +1445,7 @@ function Containers() {
               <Button
                 compact
                 icon={Trash2}
-                disabled={busy}
+                disabled={busy || selectionBusy}
                 className="border-danger/30 text-danger hover:border-danger hover:bg-[#faeeeb]"
                 onClick={() => {
                   confirm(

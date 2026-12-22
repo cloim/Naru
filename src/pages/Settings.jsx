@@ -337,6 +337,16 @@ function Settings() {
                 </SelectControl>
               </label>
               <label className={tw.field}>
+                <span>{t('엔진별 최대 동시 작업 수')}</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="16"
+                  value={value.maxParallelJobs ?? 4}
+                  onChange={(e) => setValue({ ...value, maxParallelJobs: Number(e.target.value) })}
+                />
+              </label>
+              <label className={tw.field}>
                 <span>{t('자동 갱신 간격, 초')}</span>
                 <input
                   type="number"

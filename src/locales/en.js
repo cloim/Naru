@@ -138,6 +138,8 @@ export default {
   완료: 'Completed',
   실패: 'Failed',
   '실행 중': 'Running',
+  '실행 중 {0}개 | 대기 중 {1}개': '{0} running | {1} queued',
+  '엔진별 최대 동시 작업 수': 'Maximum concurrent jobs per engine',
   종료: 'Stopped',
   생성됨: 'Created',
   '일시 정지': 'Paused',

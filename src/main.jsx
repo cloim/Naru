@@ -190,17 +190,35 @@ function Shell() {
       menuRef.current?.focus();
     };
   }, [mobile, drawer]);
-  const active = jobs.data?.find((j) => ['queued', 'running'].includes(j.state));
-  const completedRef = useRef('');
+  const active = useMemo(
+    () => (jobs.data || []).filter((j) => ['queued', 'running'].includes(j.state)),
+    [jobs.data],
+  );
+  const running = active.filter((j) => j.state === 'running').length;
+  const containerJobs = useMemo(() => {
+    const map = new Map();
+    for (const j of active) {
+      for (const id of j.containerIds || []) {
+        if (!map.has(id) || j.state === 'running') map.set(id, j);
+      }
+    }
+    return map;
+  }, [active]);
+  const [failure, setFailure] = useState(null);
+  const completedRef = useRef(null);
   useEffect(() => {
     const finished =
       jobs.data
         ?.filter((j) => ['failed', 'succeeded'].includes(j.state))
         .map((j) => j.id)
         .join(',') || '';
-    if (completedRef.current && completedRef.current !== finished)
+    if (jobs.data && completedRef.current !== null && completedRef.current !== finished) {
+      const previous = new Set(completedRef.current.split(','));
+      const failed = jobs.data.find((j) => j.state === 'failed' && !previous.has(j.id));
+      if (failed) setFailure(failed);
       queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'jobs' });
-    completedRef.current = finished;
+    }
+    if (jobs.data) completedRef.current = finished;
   }, [jobs.data, queryClient]);
   useEffect(() => setDrawer(false), [location.pathname]);
   // 화면 함수는 갱신 주기와 무관하게 같은 참조를 유지해야 그리드 컬럼 정의가 매번 다시 만들어지지 않는다.
@@ -218,7 +236,10 @@ function Shell() {
       try {
         const result = await api('/jobs', { method: 'POST', body: { type, payload } });
         setDialog(null);
-        setJobId(result.id);
+        queryClient.setQueryData(['jobs'], (old = []) => [
+          result,
+          ...old.filter((j) => j.id !== result.id),
+        ]);
         queryClient.invalidateQueries();
         return result;
       } catch (e) {
@@ -270,10 +291,10 @@ function Shell() {
       }),
     [],
   );
-  const busy = !!active || submitting;
+  const busy = submitting;
   const context = useMemo(
-    () => ({ status: status.data, job, form, confirm, view, notify, busy }),
-    [status.data, job, form, confirm, view, notify, busy],
+    () => ({ status: status.data, job, form, confirm, view, notify, busy, containerJobs }),
+    [status.data, job, form, confirm, view, notify, busy, containerJobs],
   );
   const nav = [
     ['/', t('컨테이너'), Container],
@@ -399,18 +420,40 @@ function Shell() {
                 )}
               </p>
             )}
-            {active && (
+            {active.length > 0 && (
               <button
                 className="flex items-center gap-2.5 border-b border-[#dde8d3] bg-[#edf5e2] px-9.5 py-2.5 text-left text-[12px] text-[#496d3e] max-tablet:px-4"
-                onClick={() => setJobId(active.id)}
+                onClick={() => (active.length === 1 ? setJobId(active[0].id) : navigate('/jobs'))}
               >
                 <LoaderCircle size={15} className="animate-spin [animation-duration:1.2s]" />
-                {t(jobNames[active.type]) || active.type}
+                <span role="status">
+                  {t('실행 중 {0}개 | 대기 중 {1}개', [running, active.length - running])}
+                  {active.length === 1 && ' | ' + (t(jobNames[active[0].type]) || active[0].type)}
+                </span>
                 <span className="ml-auto flex items-center gap-2">
                   {' '}
                   {t('진행 보기')} <ChevronRight size={14} />
                 </span>
               </button>
+            )}
+            {failure && (
+              <div className="flex items-center gap-2 bg-red-50 px-9.5 text-[12px] text-red-800 max-tablet:px-4">
+                <button
+                  className="min-w-0 flex-1 truncate py-2.5 text-left"
+                  onClick={() => {
+                    setJobId(failure.id);
+                    setFailure(null);
+                  }}
+                >
+                  <span role="status">
+                    {t(jobNames[failure.type]) || failure.type} {t('실패')} |{' '}
+                    {failure.error || t('진행 보기')}
+                  </span>
+                </button>
+                <button className="p-2" aria-label={t('닫기')} onClick={() => setFailure(null)}>
+                  <X size={16} />
+                </button>
+              </div>
             )}
             <main className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
               <Suspense fallback={<Skeleton />}>

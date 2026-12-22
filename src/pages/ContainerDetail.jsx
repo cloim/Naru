@@ -386,7 +386,8 @@ function ContainerDetail() {
   useLocale();
   const navigate = useNavigate();
   const { id } = useParams(),
-    { job, busy, notify } = useActions(),
+    { job, busy: submitting, notify, containerJobs } = useActions(),
+    busy = submitting || containerJobs?.has(id),
     qc = useQueryClient();
   const [searchParams] = useSearchParams();
   const [tab, setTab] = useState(

@@ -47,6 +47,25 @@ import { cn, tw } from '../tw.js';
 import { api, downloadConfig } from '../api.js';
 import { Modal } from '../components/Modal/Modal.jsx';
 import SelectControl from '../components/SelectControl/SelectControl.tsx';
+function jobLabel(row) {
+  if (!row) return '';
+  const label = t(jobNames[row.type]) || row.type;
+  if (!row.containerIds?.length) return label;
+  const action = {
+    start: '시작',
+    stop: '중지',
+    restart: '재시작',
+    remove: '삭제',
+    pause: '일시 정지',
+    unpause: '계속 실행',
+  }[row.action];
+  const target =
+    row.containerIds.length > 1
+      ? t('{0}대 선택', [row.containerIds.length])
+      : row.containerIds[0].slice(0, 12);
+  return (action ? t(action) : label) + ' | ' + target;
+}
+
 function Jobs({ openJob }) {
   const locale = useLocale();
   const data = useData('jobs', '/jobs', { refetchInterval: 2000 });
@@ -57,9 +76,9 @@ function Jobs({ openJob }) {
         headerName: t('작업'),
         minWidth: 250,
         flex: 1,
-        valueFormatter: ({ value }) => t(jobNames[value]) || value,
+        valueFormatter: ({ data }) => jobLabel(data),
         filterable: true,
-        filterValueGetter: (r) => t(jobNames[r.type]) || r.type,
+        filterValueGetter: jobLabel,
       },
       {
         field: 'state',
