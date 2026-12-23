@@ -71,7 +71,8 @@ export function engineHeaders() {
     'X-Naru-Engine-Revision': binding?.revision || '',
   };
 }
-export async function api(route, options = {}, renewed = false) {
+// 토큰과 엔진 헤더를 붙여 요청하고, 실패하면 서버가 알려 준 이유로 예외를 던진다. body는 JSON 값이나 Blob(파일)이다.
+async function request(route, options = {}, renewed = false) {
   if (!token) {
     token = bootstrapToken();
   }
@@ -100,7 +101,10 @@ export async function api(route, options = {}, renewed = false) {
       ...engineHeaders(),
       ...options.headers,
     },
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    body:
+      options.body === undefined || options.body instanceof Blob
+        ? options.body
+        : JSON.stringify(options.body),
   });
   // 서버가 재시작되면 세션 토큰이 바뀐다. 원격(https) 세션은 토큰을 한 번 다시 받아 재시도한다.
   if (response.status === 401 && !renewed) {
@@ -109,33 +113,51 @@ export async function api(route, options = {}, renewed = false) {
       window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
     } catch {}
     if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
-      return api(route, options, true);
+      return request(route, options, true);
     }
   }
-  const json = await parseJson(response);
   if (!response.ok) {
+    const json = await parseJson(response);
     const err = json.error || `HTTP ${response.status}`;
     if (globalThis.__setBootStatus) globalThis.__setBootStatus(`API 오류 (${route}): ${err}`, true);
     throw new Error(err);
   }
-  return json;
+  return response;
 }
-export async function downloadConfig() {
-  if (!token) await api('/settings');
-  const r = await fetch('/api/kubeconfig', {
-    headers: { 'X-Naru-Token': token, ...engineHeaders() },
-  });
-  if (!r.ok) {
-    const data = await parseJson(r);
-    throw new Error(data.error || `HTTP ${r.status}`);
-  }
-  const url = URL.createObjectURL(await r.blob());
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'naru-kubeconfig.yaml';
-  a.click();
-  URL.revokeObjectURL(url);
+export async function api(route, options) {
+  return parseJson(await request(route, options));
 }
+export const uploadFile = (route, file, method = 'PUT') =>
+  request(route, {
+    method,
+    body: file,
+    headers: { 'Content-Type': 'application/octet-stream' },
+  }).then(parseJson);
+export function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  // 바로 지우면 큰 파일은 저장이 시작되기 전에 주소가 사라질 수 있다.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+export async function downloadFile(route, name) {
+  saveBlob(await (await request(route)).blob(), name);
+}
+// 볼륨은 클 수 있으므로 메모리에 담지 않고, 한 번만 쓸 수 있는 주소를 받아 브라우저가 바로 저장하게 한다.
+export async function downloadVolume(name) {
+  const { url } = await api(`/volumes/${encodeURIComponent(name)}/export`, { method: 'POST' });
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = '';
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+export const downloadConfig = () => downloadFile('/kubeconfig', 'naru-kubeconfig.yaml');
 export async function openExternal(url) {
   if (!url) return;
   try {

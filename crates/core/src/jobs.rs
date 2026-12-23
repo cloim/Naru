@@ -8,7 +8,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) mod scheduler;
 pub use scheduler::start_scheduler;
@@ -27,8 +27,8 @@ static REGISTRY: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^(?:[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?|https://index\.docker\.io/v1/)$")
 });
 static TAR_FILE: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)^[a-zA-Z]:[\\/].+\.tar$"));
-static K8S_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9.-]{0,252}$"));
-static K8S_NAMESPACE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9-]{0,62}$"));
+pub static K8S_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9.-]{0,252}$"));
+pub static K8S_NAMESPACE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9][a-z0-9-]{0,62}$"));
 static HOST_IP: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\d{1,3}\.){3}\d{1,3}$"));
 
 /// A strict object reader: every key must be declared, missing optional keys take defaults.
@@ -380,9 +380,15 @@ pub fn jobs_dir() -> PathBuf {
     data().join("jobs")
 }
 
+/// Finished records do not change, so polls reuse them while the file's time and size stay the same.
+type Finished = std::collections::HashMap<PathBuf, (SystemTime, u64, Value)>;
+static FINISHED: LazyLock<std::sync::Mutex<Finished>> = LazyLock::new(Default::default);
+
 pub async fn job_list() -> Result<Vec<Value>> {
     let dir = jobs_dir();
     tokio::fs::create_dir_all(&dir).await?;
+    let mut known = std::mem::take(&mut *FINISHED.lock().unwrap());
+    let mut finished = Finished::new();
     let mut jobs = vec![];
     let mut entries = tokio::fs::read_dir(&dir).await?;
     while let Some(entry) = entries.next_entry().await? {
@@ -390,13 +396,29 @@ pub async fn job_list() -> Result<Vec<Value>> {
         if name.ends_with(".json") {
             // Never schedule around an unreadable reservation. Retention may
             // concurrently remove a completed record, which is safe to skip.
-            match read_json::<Value>(&entry.path(), None).await {
-                Ok(job) => jobs.push(job),
+            let path = entry.path();
+            // Taken before the read: a change during it then shows as a different time on the next poll.
+            let stamp = entry.metadata().await.ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+            if let Some((time, len, job)) = known.remove(&path) {
+                if stamp == Some((time, len)) {
+                    jobs.push(job.clone());
+                    finished.insert(path, (time, len, job));
+                    continue;
+                }
+            }
+            match read_json::<Value>(&path, None).await {
+                Ok(job) => {
+                    if let (false, Some((time, len))) = (active(&job), stamp) {
+                        finished.insert(path, (time, len, job.clone()));
+                    }
+                    jobs.push(job);
+                }
                 Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound) => return Err(e),
                 Err(_) => continue,
             }
         }
     }
+    *FINISHED.lock().unwrap() = finished;
     jobs.sort_by(|a, b| {
         b["createdAt"]
             .as_str()
@@ -471,12 +493,14 @@ pub async fn prune_jobs(now_ms: i64) -> Result<()> {
     Ok(())
 }
 
-pub async fn reconcile_jobs() -> Result<()> {
-    for job in job_list().await? {
-        if !active(&job) {
+/// Marks jobs whose worker died and returns the current list.
+pub async fn reconcile_jobs() -> Result<Vec<Value>> {
+    let mut jobs = job_list().await?;
+    for job in &mut jobs {
+        if !active(job) {
             continue;
         }
-        if scheduler::waiting(&job) {
+        if scheduler::waiting(job) {
             continue;
         }
         if job["state"] == "queued"
@@ -498,6 +522,7 @@ pub async fn reconcile_jobs() -> Result<()> {
         let _guard = scheduler::queue_lock().await?;
         let latest: Value = read_json(&file, None).await?;
         if !active(&latest) || latest["pid"] != job["pid"] || latest["state"] != job["state"] {
+            *job = latest;
             continue;
         }
         let mut failed = job.clone();
@@ -506,6 +531,7 @@ pub async fn reconcile_jobs() -> Result<()> {
             "작업 프로세스가 종료되었습니다. 로그를 확인하고 다시 실행해 주세요.".into();
         failed["finishedAt"] = now().into();
         atomic_json(&file, &failed).await?;
+        *job = failed;
         let _ = tokio::fs::remove_file(jobs_dir().join(format!("{id}.input.json.private"))).await;
     }
     let lock = data().join("runtime.lock");
@@ -514,7 +540,20 @@ pub async fn reconcile_jobs() -> Result<()> {
             let _ = tokio::fs::remove_file(&lock).await;
         }
     }
-    prune_jobs(chrono::Utc::now().timestamp_millis()).await
+    // Screens call this every second or so while a job runs; old records can wait a minute.
+    static PRUNED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let due = {
+        let mut last = PRUNED.lock().unwrap();
+        let due = last.is_none_or(|at| at.elapsed() > Duration::from_secs(60));
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    };
+    if due {
+        prune_jobs(chrono::Utc::now().timestamp_millis()).await?;
+    }
+    Ok(jobs)
 }
 
 pub async fn submit(kind: &str, input: &Value) -> Result<Value> {

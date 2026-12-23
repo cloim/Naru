@@ -7,6 +7,7 @@ pub mod diagnostics;
 pub mod disk;
 pub mod engine;
 pub mod extensions;
+pub mod files;
 pub mod forwarding;
 pub mod fswatch;
 pub mod hub;

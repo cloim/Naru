@@ -1,6 +1,5 @@
-import { engineHeaders } from '../api.js';
 import { t, useLocale } from '../i18n.js';
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Folder,
@@ -26,8 +25,11 @@ import {
   bytes,
 } from '../ui.jsx';
 import { Modal } from './Modal/Modal.jsx';
-import { api } from '../api.js';
+import { api, downloadFile, downloadVolume, uploadFile } from '../api.js';
 import { cn, tw } from '../tw.js';
+
+// 서버가 파일 하나를 메모리에 담아 옮기는 한도(files.rs의 FILE_LIMIT)와 같다.
+const FILE_LIMIT = 100 * 1024 * 1024;
 
 export function ResourceFileExplorer({
   containerId,
@@ -42,18 +44,22 @@ export function ResourceFileExplorer({
   const qc = useQueryClient();
   const [currentPath, setCurrentPath] = useState('/');
   const [search, setSearch] = useState('');
+  useEffect(() => setSearch(''), [currentPath]);
   const [editFile, setEditFile] = useState(null);
   const [editContent, setEditContent] = useState('');
   const [saving, setSaving] = useState(false);
+  const [transferring, setTransferring] = useState(false);
+  const edited = !!editFile && editContent !== editFile.text;
 
-  const queryKey = [`${targetType}-files`, targetId, currentPath];
-  const files = useData(
-    queryKey,
-    `/${targetType}/${targetId}/files?path=${encodeURIComponent(currentPath)}`,
-    {
-      enabled: !!targetId && !(isVolume && status?.managed === false),
-    },
-  );
+  const filesRoute = `/${targetType}/${encodeURIComponent(targetId)}/files`;
+  const queryKey = `${filesRoute}:${currentPath}`;
+  const files = useData(queryKey, `${filesRoute}?path=${encodeURIComponent(currentPath)}`, {
+    enabled: !!targetId && !(isVolume && status?.managed === false),
+  });
+
+  // 장치나 소켓은 파일처럼 읽을 수 없고, 볼륨 안의 링크는 볼륨 밖을 가리킬 수 있어 서버가 열지 않는다.
+  const readable = (entry) => entry.mode[0] === '-' || (!!entry.link && !isVolume);
+  const openable = (entry) => (entry.link && isVolume ? false : entry.isDir || readable(entry));
 
   const pathParts = useMemo(() => {
     const parts = currentPath.split('/').filter(Boolean);
@@ -82,11 +88,9 @@ export function ResourceFileExplorer({
 
   const openFile = async (entry) => {
     try {
-      const res = await api(
-        `/${targetType}/${targetId}/files/content?path=${encodeURIComponent(entry.path)}`,
-      );
-      setEditFile(entry);
-      setEditContent(res.text ?? '');
+      const res = await api(`${filesRoute}/content?path=${encodeURIComponent(entry.path)}`);
+      setEditFile({ ...entry, text: res.text });
+      setEditContent(res.text);
     } catch (e) {
       notify(e);
     }
@@ -96,11 +100,11 @@ export function ResourceFileExplorer({
     if (!editFile) return;
     setSaving(true);
     try {
-      await api(`/${targetType}/${targetId}/files/content`, {
+      await api(`${filesRoute}/content`, {
         method: 'PUT',
         body: { path: editFile.path, text: editContent },
       });
-      qc.invalidateQueries({ queryKey });
+      qc.invalidateQueries({ queryKey: [queryKey] });
       notify(t('파일을 저장했습니다.'));
       setEditFile(null);
     } catch (e) {
@@ -115,82 +119,69 @@ export function ResourceFileExplorer({
       t('파일 삭제'),
       t('{0}을(를) 삭제합니다. 되돌릴 수 없습니다.', [entry.name]),
       async () => {
-        try {
-          await api(`/${targetType}/${targetId}/files?path=${encodeURIComponent(entry.path)}`, {
-            method: 'DELETE',
-          });
-          qc.invalidateQueries({ queryKey });
-          notify(t('삭제했습니다.'));
-        } catch (e) {
-          notify(e);
-        }
+        await api(`${filesRoute}?path=${encodeURIComponent(entry.path)}`, { method: 'DELETE' });
+        qc.invalidateQueries({ queryKey: [queryKey] });
+        return true;
       },
     );
   };
 
+  const upload = async (file) => {
+    const targetPath = (currentPath === '/' ? '' : currentPath) + '/' + file.name;
+    setTransferring(true);
+    try {
+      await uploadFile(`${filesRoute}/raw?path=${encodeURIComponent(targetPath)}`, file);
+      qc.invalidateQueries({ queryKey: [queryKey] });
+    } finally {
+      setTransferring(false);
+    }
+    return true;
+  };
+
   const handleFileUpload = (e) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const text = reader.result;
-      const targetPath = (currentPath === '/' ? '' : currentPath) + '/' + file.name;
-      try {
-        await api(`/${targetType}/${targetId}/files/content`, {
-          method: 'PUT',
-          body: { path: targetPath, text: String(text) },
-        });
-        qc.invalidateQueries({ queryKey });
-        notify(t('{0} 업로드 완료', [file.name]));
-      } catch (err) {
-        notify(err);
-      }
-    };
-    reader.readAsText(file);
     e.target.value = '';
+    if (!file) return;
+    if (file.size > FILE_LIMIT) {
+      notify(new Error(t('파일은 하나에 {0}까지 올릴 수 있습니다.', [bytes(FILE_LIMIT)])));
+      return;
+    }
+    if (files.data?.entries?.some((entry) => entry.name === file.name)) {
+      confirm(
+        t('파일 덮어쓰기'),
+        t('{0} 파일이 이미 있습니다. 새 파일로 덮어씁니다.', [file.name]),
+        () => upload(file),
+      );
+      return;
+    }
+    upload(file).catch(notify);
   };
 
   const handleArchiveRestore = (e) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     confirm(
       t('볼륨 데이터 복원'),
       t('{0} 아카이브로 볼륨 데이터를 덮어씁니다. 계속하시겠습니까?', [file.name]),
       async () => {
-        try {
-          const buffer = await file.arrayBuffer();
-          const res = await fetch(`/api/volumes/${encodeURIComponent(targetId)}/import`, {
-            method: 'POST',
-            headers: { ...engineHeaders(), 'Content-Type': 'application/gzip' },
-            body: buffer,
-          });
-          if (!res.ok) throw new Error(await res.text());
-          qc.invalidateQueries({ queryKey: [`${targetType}-files`, targetId] });
-          notify(t('볼륨 데이터를 성공적으로 복원했습니다.'));
-        } catch (err) {
-          notify(err);
-        }
+        await uploadFile(`/volumes/${encodeURIComponent(targetId)}/import`, file, 'POST');
+        qc.invalidateQueries({ queryKey: [queryKey] });
+        notify(t('볼륨 데이터를 성공적으로 복원했습니다.'));
+        return true;
       },
     );
-    e.target.value = '';
   };
 
-  const downloadFile = (entry) => {
-    api(`/${targetType}/${targetId}/files/content?path=${encodeURIComponent(entry.path)}`)
-      .then((res) => {
-        const blob = new Blob([res.text], { type: 'text/plain;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = entry.name;
-        a.click();
-        URL.revokeObjectURL(url);
-      })
-      .catch(notify);
-  };
-
-  const downloadVolumeBackup = () => {
-    window.open(`/api/volumes/${encodeURIComponent(targetId)}/export`, '_blank');
+  const download = async (entry) => {
+    setTransferring(true);
+    try {
+      await downloadFile(`${filesRoute}/raw?path=${encodeURIComponent(entry.path)}`, entry.name);
+    } catch (e) {
+      notify(e);
+    } finally {
+      setTransferring(false);
+    }
   };
 
   if (isVolume && status?.managed === false)
@@ -206,6 +197,7 @@ export function ResourceFileExplorer({
             className="inline-flex h-8 w-8 items-center justify-center rounded-[6px] border border-[#dce2d9] bg-white text-[#738177] hover:border-[#bdcdbb] hover:text-brand disabled:opacity-40"
             onClick={goUp}
             title={t('상위 디렉터리로 이동')}
+            aria-label={t('상위 디렉터리로 이동')}
           >
             <CornerLeftUp size={16} />
           </button>
@@ -248,7 +240,7 @@ export function ResourceFileExplorer({
               <Button
                 compact
                 icon={Download}
-                onClick={downloadVolumeBackup}
+                onClick={() => downloadVolume(targetId).catch(notify)}
                 title={t('볼륨 전체 데이터를 TAR.GZ로 압축 다운로드')}
               >
                 {t('백업')}
@@ -270,8 +262,13 @@ export function ResourceFileExplorer({
           )}
           <label className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-[6px] border border-[#dce2d9] bg-white px-2.5 text-[12px] font-semibold text-ink hover:border-[#bdcdbb] hover:bg-[#f2f6ed]">
             <Upload size={14} />
-            <span>{t('파일 업로드')}</span>
-            <input type="file" className="hidden" onChange={handleFileUpload} />
+            <span>{transferring ? t('전송 중…') : t('파일 업로드')}</span>
+            <input
+              type="file"
+              className="hidden"
+              disabled={transferring}
+              onChange={handleFileUpload}
+            />
           </label>
           <Button
             compact
@@ -306,8 +303,13 @@ export function ResourceFileExplorer({
                 ) : (
                   <FileText size={17} className="flex-none text-[#7a857c]" />
                 )}
-                <div
-                  className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2"
+                <button
+                  type="button"
+                  className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+                  disabled={!openable(entry)}
+                  title={
+                    entry.link && isVolume ? t('볼륨 안의 링크는 열 수 없습니다') : undefined
+                  }
                   onClick={() => (entry.isDir ? setCurrentPath(entry.path) : openFile(entry))}
                 >
                   <span
@@ -317,23 +319,27 @@ export function ResourceFileExplorer({
                     )}
                   >
                     {entry.name}
+                    {entry.link && (
+                      <span className="font-normal text-[#8c978e]"> → {entry.link}</span>
+                    )}
                   </span>
-                  <div className="flex items-center gap-4 text-[#8c978e]">
+                  <span className="flex flex-none items-center gap-4 text-[#8c978e]">
                     <span className="font-mono text-[11px]">{entry.mode}</span>
                     <span className="w-16 text-right font-mono text-[11px]">
-                      {entry.isDir ? '-' : bytes(entry.size)}
+                      {entry.isDir || entry.link ? '-' : bytes(entry.size)}
                     </span>
-                  </div>
-                </div>
+                  </span>
+                </button>
 
                 <div className="flex flex-none items-center gap-1">
-                  {!entry.isDir && (
+                  {!entry.isDir && readable(entry) && (
                     <>
                       <IconButton icon={Edit} label={t('편집')} onClick={() => openFile(entry)} />
                       <IconButton
                         icon={Download}
                         label={t('다운로드')}
-                        onClick={() => downloadFile(entry)}
+                        disabled={transferring}
+                        onClick={() => download(entry)}
                       />
                     </>
                   )}
@@ -356,6 +362,8 @@ export function ResourceFileExplorer({
           isOpen
           title={editFile.name}
           size="lg"
+          closeOnOverlayClick={!edited}
+          closeOnEscape={!edited}
           onClose={() => setEditFile(null)}
           footer={
             <>

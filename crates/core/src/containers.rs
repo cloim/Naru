@@ -32,26 +32,14 @@ pub async fn save_container_locks(locks: &BTreeSet<String>) -> Result<()> {
 
 /// Updates the lock status of a single container.
 pub async fn set_container_lock(id: &str, locked: bool) -> Result<BTreeSet<String>> {
-    let mut locks = load_container_locks().await?;
-    let trimmed = id.trim_start_matches('/');
-    if locked {
-        locks.insert(id.to_string());
-        if trimmed != id {
-            locks.insert(trimmed.to_string());
-        }
-    } else {
-        locks.remove(id);
-        locks.remove(trimmed);
-        if id.len() >= 12 {
-            locks.remove(&id[..12]);
-        }
-    }
-    save_container_locks(&locks).await?;
-    Ok(locks)
+    batch_set_container_locks(&[id.to_string()], locked).await
 }
 
 /// Updates the lock status of multiple containers at once.
 pub async fn batch_set_container_locks(ids: &[String], locked: bool) -> Result<BTreeSet<String>> {
+    // The server and job workers both change this file; without the lock one of two changes would be lost,
+    // and a container the user protected could be pruned.
+    let _guard = crate::jobs::scheduler::file_lock(&data().join("container_locks.lock")).await?;
     let mut locks = load_container_locks().await?;
     for id in ids {
         let trimmed = id.trim_start_matches('/');
@@ -63,8 +51,8 @@ pub async fn batch_set_container_locks(ids: &[String], locked: bool) -> Result<B
         } else {
             locks.remove(id);
             locks.remove(trimmed);
-            if id.len() >= 12 {
-                locks.remove(&id[..12]);
+            if let Some(short) = id.get(..12) {
+                locks.remove(short);
             }
         }
     }
@@ -75,7 +63,7 @@ pub async fn batch_set_container_locks(ids: &[String], locked: bool) -> Result<B
 /// Checks whether a container is locked against pruning.
 pub fn is_container_locked(locks: &BTreeSet<String>, container: &Value) -> bool {
     let id = container["Id"].as_str().unwrap_or_default();
-    if !id.is_empty() && (locks.contains(id) || (id.len() >= 12 && locks.contains(&id[..12]))) {
+    if !id.is_empty() && (locks.contains(id) || id.get(..12).is_some_and(|short| locks.contains(short))) {
         return true;
     }
     if let Some(names) = container["Names"].as_array() {

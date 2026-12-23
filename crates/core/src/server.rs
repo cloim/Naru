@@ -4,12 +4,12 @@ use crate::connections::{change_connections, connections, resolve_target, Profil
 use crate::containers::{batch_set_container_locks, load_container_locks, set_container_lock};
 use crate::context::{engine_key, target, with_target};
 use crate::engine::{self, cli, cli_output, docker, encode};
-use crate::jobs::{job_list, reconcile_jobs, submit, IDENTIFIER, PROJECT_NAME};
+use crate::jobs::{reconcile_jobs, submit, IDENTIFIER, K8S_NAME, K8S_NAMESPACE, PROJECT_NAME};
 use crate::projects::{find_project, forget_project, label, list_projects, read_project_files, LABEL_PROJECT, LABEL_SERVICE};
-use crate::runner::{args, distributions, hidden, wsl, wsl_sh, Opts};
+use crate::runner::{args, distributions, wsl, wsl_sh, Opts};
 use crate::runtime::{self, require_managed, require_ready};
 use crate::security::{access, load_remote, parse_remote, token_matches, Remote, Request as AccessRequest};
-use crate::state::{data, read_json, root, save_settings, settings, Settings, DISTRO};
+use crate::state::{data, read_json, read_json_dir, root, save_settings, settings, Settings};
 use crate::web::{invalid, ok, ApiResult, AppError};
 use anyhow::{anyhow, bail, Result};
 use axum::body::Body;
@@ -23,7 +23,6 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tower_http::services::{ServeDir, ServeFile};
@@ -34,37 +33,92 @@ pub struct App {
     /// Tailscale remote access; replaced in place when the setting is saved.
     remote: std::sync::RwLock<Option<Remote>>,
     kubernetes: Mutex<Option<KubernetesBridge>>,
-    cache: Mutex<HashMap<String, (Instant, Value)>>,
+    cache: Mutex<Cache>,
     completed_jobs: Mutex<String>,
 }
 
 type Shared = State<Arc<App>>;
 
+/// One read's latest result. `loading` lets screens asking for the same read at once share it.
+#[derive(Default)]
+struct Entry {
+    value: Option<(Instant, Value)>,
+    failed: Option<(Instant, String)>,
+    loading: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Default)]
+struct Cache {
+    /// Raised by each clear, so a read that began before a change cannot store its outdated result.
+    generation: u64,
+    entries: HashMap<String, Entry>,
+}
+
 impl App {
+    fn new(port: u16, token: String, remote: Option<Remote>) -> Arc<App> {
+        Arc::new(App {
+            port,
+            token,
+            remote: std::sync::RwLock::new(remote),
+            kubernetes: Mutex::new(None),
+            cache: Mutex::default(),
+            completed_jobs: Mutex::default(),
+        })
+    }
+
     /// Results of the same read within a few seconds are shared across screens and polls.
     async fn cached<F>(&self, key: &str, ttl: Duration, load: F) -> Result<Value>
     where
         F: std::future::Future<Output = Result<Value>>,
     {
         let key = format!("{}:{key}", serde_json::to_string(&target())?);
-        if let Some((at, value)) = self.cache.lock().unwrap().get(&key) {
-            if at.elapsed() < ttl {
-                return Ok(value.clone());
+        let fresh = |entry: &Entry| entry.value.as_ref().filter(|(at, _)| at.elapsed() < ttl).map(|(_, v)| v.clone());
+        let asked = Instant::now();
+        let loading = {
+            let mut cache = self.cache.lock().unwrap();
+            let entry = cache.entries.entry(key.clone()).or_default();
+            if let Some(value) = fresh(entry) {
+                return Ok(value);
+            }
+            entry.loading.clone()
+        };
+        let _turn = loading.lock().await;
+        let generation = {
+            let mut cache = self.cache.lock().unwrap();
+            let generation = cache.generation;
+            let entry = cache.entries.entry(key.clone()).or_default();
+            if let Some(value) = fresh(entry) {
+                return Ok(value);
+            }
+            // The read this request waited for failed; its answer holds here too. Trying again in turn would
+            // make every waiting screen sit through its own timeout, one after another.
+            if let Some((_, message)) = entry.failed.as_ref().filter(|(at, _)| *at > asked) {
+                bail!(message.clone());
+            }
+            generation
+        };
+        let result = load.await;
+        let mut cache = self.cache.lock().unwrap();
+        if cache.generation == generation {
+            let entry = cache.entries.entry(key).or_default();
+            match &result {
+                Ok(value) => (entry.value, entry.failed) = (Some((Instant::now(), value.clone())), None),
+                Err(e) => entry.failed = Some((Instant::now(), e.to_string())),
             }
         }
-        let value = load.await?;
-        self.cache.lock().unwrap().insert(key, (Instant::now(), value.clone()));
-        Ok(value)
+        result
     }
 
     fn clear(&self) {
-        self.cache.lock().unwrap().clear();
+        let mut cache = self.cache.lock().unwrap();
+        cache.generation += 1;
+        cache.entries.clear();
     }
 }
 
 const SHORT: Duration = Duration::from_secs(3);
 
-fn id_param(id: &str) -> Result<String> {
+pub(crate) fn id_param(id: &str) -> Result<String> {
     if !IDENTIFIER.is_match(id) {
         return Err(invalid("id 형식을 확인해 주세요."));
     }
@@ -106,12 +160,14 @@ async fn security(State(app): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>
             return forbidden("Tailscale Serve 프록시를 통한 원격 요청만 세션을 발급할 수 있습니다.");
         }
     }
+    // A volume download is opened by the browser itself and carries a one-time ticket instead (files.rs).
+    let download = path == crate::files::DOWNLOAD_PATH;
     // The terminal socket carries a one-time ticket instead of the token; it must come from a page.
     let terminal = path == "/api/terminal";
     if terminal && headers.get("origin").is_none() {
         return forbidden("터미널은 Naru 화면에서만 열 수 있습니다.");
     }
-    if path.starts_with("/api/") && path != "/api/session" && !terminal {
+    if path.starts_with("/api/") && path != "/api/session" && !terminal && !download {
         let supplied = headers.get("x-naru-token").and_then(|v| v.to_str().ok()).unwrap_or_default();
         if !token_matches(supplied, &app.token) {
             return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "페이지를 새로고침해 연결을 갱신해 주세요." }))).into_response();
@@ -124,8 +180,22 @@ async fn security(State(app): Shared, ConnectInfo(peer): ConnectInfo<SocketAddr>
     h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
     if path.starts_with("/api/") {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    } else if let Ok(policy) = HeaderValue::from_str(&content_policy(app.port)) {
+        h.insert(header::CONTENT_SECURITY_POLICY, policy);
     }
     response
+}
+
+/// Screens run only Naru's own script files, so text from an image, log or file name that slipped into a page
+/// could not run code with the session token. The grid and the terminal set inline styles; extension pages load
+/// from their own origins on the next port; `ipc:` is the desktop window's own channel.
+fn content_policy(port: u16) -> String {
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
+         font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; frame-src http://*.localhost:{}; \
+         object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        port + 1
+    )
 }
 
 static LOCAL_ONLY: LazyLock<Regex> =
@@ -186,7 +256,8 @@ async fn container_proxy(State(app): Shared, ConnectInfo(peer): ConnectInfo<Sock
     if crate::security::winacl::is_loopback_peer_tailscaled(peer, app.port) {
         return forbidden("Tailscale Serve에서는 컨테이너 프록시에 접근할 수 없습니다.");
     }
-    let Ok(list) = engine::list("containers").await else { return next.run(req).await };
+    let list = app.cached("containers", SHORT, engine::list("containers")).await;
+    let Ok(list) = list else { return next.run(req).await };
     let port = list.as_array().into_iter().flatten().find_map(|c| {
         let n = c["Names"][0].as_str().or(c["Id"].as_str()).unwrap_or_default().trim_start_matches('/').to_lowercase();
         (n == name).then(|| {
@@ -216,9 +287,20 @@ async fn container_proxy(State(app): Shared, ConnectInfo(peer): ConnectInfo<Sock
 async fn proxy_to(port: u64, mut req: Request) -> Result<Response> {
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port as u16)).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
-    tokio::spawn(conn);
+    tokio::spawn(conn.with_upgrades());
     req.headers_mut().insert(header::HOST, HeaderValue::from_str(&format!("127.0.0.1:{port}"))?);
-    let response = sender.send_request(req).await?;
+    let client = hyper::upgrade::on(&mut req);
+    let mut response = sender.send_request(req).await?;
+    // A WebSocket, e.g. a development server's live reload: after the 101 both sides speak freely.
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let container = hyper::upgrade::on(&mut response);
+        tokio::spawn(async move {
+            if let (Ok(client), Ok(container)) = tokio::join!(client, container) {
+                let (mut client, mut container) = (hyper_util::rt::TokioIo::new(client), hyper_util::rt::TokioIo::new(container));
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut container).await;
+            }
+        });
+    }
     Ok(response.map(Body::new))
 }
 
@@ -243,210 +325,6 @@ async fn put_settings(State(app): Shared, Json(body): Json<Value>) -> ApiResult 
     }
     app.clear();
     Ok(Json(serde_json::to_value(value)?))
-}
-
-fn parse_ls(output: &str, base: &str) -> Vec<Value> {
-    let mut entries: Vec<Value> = output
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with("total"))
-        .filter_map(|line| {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 8 {
-                return None;
-            }
-            let mode = parts[0];
-            // long-iso dates take two fields, busybox dates three.
-            let start = if parts.get(5).is_some_and(|p| p.contains('-')) { 7 } else { 8 };
-            let name = parts.get(start..)?.join(" ");
-            if name.is_empty() || name == "." || name == ".." {
-                return None;
-            }
-            Some(json!({
-                "name": name, "path": join_posix(base, &name), "isDir": mode.starts_with('d'),
-                "size": parts[4].parse::<u64>().unwrap_or(0), "mode": mode,
-            }))
-        })
-        .collect();
-    entries.sort_by(|a, b| {
-        b["isDir"].as_bool().cmp(&a["isDir"].as_bool()).then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
-    });
-    entries
-}
-
-/// Normalizes a POSIX path the way path.posix.normalize does, keeping it absolute.
-fn normalize_posix(raw: &str) -> String {
-    let mut parts: Vec<&str> = vec![];
-    for part in raw.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            p => parts.push(p),
-        }
-    }
-    format!("/{}", parts.join("/"))
-}
-
-fn join_posix(base: &str, name: &str) -> String {
-    normalize_posix(&format!("{base}/{name}"))
-}
-
-const LIST_DIR: &str = "ls -la --time-style=long-iso -- \"$1\" 2>/dev/null || ls -la -- \"$1\"";
-
-async fn container_files(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let id = id_param(&id)?;
-    let path = normalize_posix(q.get("path").map_or("/", String::as_str));
-    let output = cli(&args(["exec", &id, "sh", "-c", LIST_DIR, "sh", &path]), Opts::timeout(15)).await?;
-    Ok(Json(json!({ "path": path, "entries": parse_ls(&output, &path) })))
-}
-
-async fn container_file(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let id = id_param(&id)?;
-    let path = normalize_posix(q.get("path").map_or("", String::as_str));
-    if path == "/" {
-        return Err(invalid("파일 경로를 지정해 주세요.").into());
-    }
-    let text = cli(&args(["exec", &id, "cat", "--", &path]), Opts::timeout(15)).await?;
-    Ok(Json(json!({ "path": path, "text": text })))
-}
-
-fn file_body(body: &Value) -> Result<(String, String)> {
-    let ok_keys = body.as_object().is_some_and(|o| o.keys().all(|k| k == "path" || k == "text"));
-    match (body["path"].as_str(), body["text"].as_str()) {
-        (Some(p), Some(t)) if ok_keys && !p.is_empty() && p.len() <= 4096 && t.len() <= 10 * 1024 * 1024 => {
-            Ok((p.to_string(), t.to_string()))
-        }
-        _ => Err(invalid("파일 저장 요청을 확인해 주세요.")),
-    }
-}
-
-async fn save_container_file(Path(id): Path<String>, Json(body): Json<Value>) -> ApiResult {
-    let id = id_param(&id)?;
-    let (path, text) = file_body(&body)?;
-    let path = normalize_posix(&path);
-    cli(&args(["exec", "-i", &id, "sh", "-c", "cat > \"$1\"", "sh", &path]), Opts::timeout(15).input(text)).await?;
-    Ok(Json(json!({ "ok": true, "path": path })))
-}
-
-async fn delete_container_file(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let id = id_param(&id)?;
-    let path = normalize_posix(q.get("path").map_or("", String::as_str));
-    if path == "/" {
-        return Err(invalid("루트 디렉터리는 삭제할 수 없습니다.").into());
-    }
-    cli(&args(["exec", &id, "rm", "-rf", "--", &path]), Opts::timeout(15)).await?;
-    ok()
-}
-
-/// A path inside a volume, never above its mount point.
-/// Returns `(mountpoint, rel)` so handlers can enforce symlink-free confinement inside `mountpoint`.
-async fn volume_path(id: &str, raw: &str) -> Result<(String, String)> {
-    let id = id_param(id)?;
-    let vol = engine::inspect("volumes", &id).await?;
-    let mountpoint = vol["Mountpoint"].as_str().filter(|m| !m.is_empty()).ok_or_else(|| anyhow!("볼륨 마운트 경로를 찾을 수 없습니다."))?;
-    let rel = normalize_posix(raw);
-    Ok((mountpoint.trim_end_matches('/').to_string(), rel))
-}
-
-/// Shell helper that walks every component of `$2` under `$1` and fails closed if any
-/// component is a symlink (or if `check_leaf=1` and the leaf itself is a symlink).
-const VOL_NO_SYMLINK_PREFIX: &str = "\
-mp=\"$1\"; rel=\"$2\"; \
-cur=\"$mp\"; \
-old_ifs=\"$IFS\"; IFS=/; \
-for seg in $rel; do \
-  [ -z \"$seg\" ] && continue; \
-  [ -L \"$cur\" ] && { echo 'symlink component not allowed' >&2; exit 1; }; \
-  cur=\"$cur/$seg\"; \
-done; \
-IFS=\"$old_ifs\"; ";
-
-async fn volume_files(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let (mp, rel) = volume_path(&id, q.get("path").map_or("/", String::as_str)).await?;
-    let script = format!("{VOL_NO_SYMLINK_PREFIX}[ -L \"$cur\" ] && {{ echo 'symlink not allowed' >&2; exit 1; }}; ls -la -- \"$cur\" 2>/dev/null || true");
-    let output = wsl(&args(["sh", "-c", &script, "sh", &mp, &rel]), Opts::timeout(15)).await?;
-    Ok(Json(json!({ "path": rel, "entries": parse_ls(&output, &rel) })))
-}
-
-async fn volume_file(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let (mp, rel) = volume_path(&id, q.get("path").map_or("", String::as_str)).await?;
-    let script = format!("{VOL_NO_SYMLINK_PREFIX}[ -L \"$cur\" ] && {{ echo 'symlink not allowed' >&2; exit 1; }}; cat -- \"$cur\"");
-    let text = wsl(&args(["sh", "-c", &script, "sh", &mp, &rel]), Opts::timeout(15)).await?;
-    Ok(Json(json!({ "path": rel, "text": text })))
-}
-
-async fn save_volume_file(Path(id): Path<String>, Json(body): Json<Value>) -> ApiResult {
-    let (path, text) = file_body(&body)?;
-    let (mp, rel) = volume_path(&id, &path).await?;
-    let script = format!("{VOL_NO_SYMLINK_PREFIX}[ -L \"$cur\" ] && {{ echo 'symlink not allowed' >&2; exit 1; }}; cat > \"$cur\"");
-    wsl(&args(["sh", "-c", &script, "sh", &mp, &rel]), Opts::timeout(15).input(text)).await?;
-    Ok(Json(json!({ "ok": true, "path": rel })))
-}
-
-async fn delete_volume_file(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let (mp, rel) = volume_path(&id, q.get("path").map_or("", String::as_str)).await?;
-    if rel == "/" {
-        return Err(invalid("루트 디렉터리는 삭제할 수 없습니다.").into());
-    }
-    // Reject any symlinked parent directory; if the leaf itself is a symlink, unlink only the symlink.
-    let script = format!("{VOL_NO_SYMLINK_PREFIX}if [ -L \"$cur\" ]; then rm -f -- \"$cur\"; else rm -rf -- \"$cur\"; fi");
-    wsl(&args(["sh", "-c", &script, "sh", &mp, &rel]), Opts::timeout(15)).await?;
-    ok()
-}
-
-fn tar_child(extra: &[&str]) -> Result<crate::runner::TreeChild> {
-    crate::runner::assert_distro_available()?;
-    let mut a = args(["--distribution", DISTRO, "--user", "root", "--exec", "tar"]);
-    a.extend(extra.iter().map(|s| s.to_string()));
-    let spawned = hidden("wsl.exe").args(a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    Ok(crate::runner::TreeChild::new(spawned, Duration::from_millis(500)))
-}
-
-async fn export_volume(Path(id): Path<String>) -> Result<Response, AppError> {
-    let (mountpoint, _) = volume_path(&id, "/").await?;
-    let mut child = tar_child(&["-czf", "-", "-C", &mountpoint, "."])?;
-    let stdout = child.take_stdout().ok_or_else(|| anyhow!("볼륨 내보내기 stdout 파이프를 열 수 없습니다."))?;
-    // The child lives as long as the download stream; dropping either closes stdout then reaps the WSL tree.
-    let stream = tokio_util::io::ReaderStream::new(stdout);
-    let body = Body::from_stream(futures_util::StreamExt::map(stream, move |chunk| {
-        let _keep = &child;
-        chunk
-    }));
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/gzip".to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}.tar.gz\"", encode(&id))),
-        ],
-        body,
-    )
-        .into_response())
-}
-
-async fn import_volume(Path(id): Path<String>, body: axum::body::Bytes) -> ApiResult {
-    let (mountpoint, _) = volume_path(&id, "/").await?;
-    // Refuse import if any pre-existing symlink inside the volume exists so tar cannot write through it as WSL root.
-    let symlinks = wsl(
-        &args(["sh", "-c", "find \"$1\" -type l -print -quit", "sh", &mountpoint]),
-        Opts::timeout(15),
-    )
-    .await?;
-    if !symlinks.trim().is_empty() {
-        return Err(invalid("볼륨 내부에 심볼릭 링크가 있어 안전하게 복원할 수 없습니다.").into());
-    }
-    let mut child = tar_child(&["-xozf", "-", "-C", &mountpoint])?;
-    let mut stdin = child.take_stdin().ok_or_else(|| anyhow!("볼륨 복원 stdin 파이프를 열 수 없습니다."))?;
-    tokio::io::AsyncWriteExt::write_all(&mut stdin, &body).await?;
-    drop(stdin);
-    let status = child.wait().await?;
-    if !status.success() {
-        bail_api(&format!("복원 실패 (exit code {})", status.code().unwrap_or(-1)))?;
-    }
-    ok()
-}
-
-fn bail_api(message: &str) -> Result<()> {
-    bail!(message.to_string())
 }
 
 /// Environment variables an image needs before its first run (needs.rs). Moby only: it reads the image
@@ -501,8 +379,7 @@ fn job_scope(job: &Value) -> String {
 }
 
 async fn jobs(State(app): Shared) -> ApiResult {
-    reconcile_jobs().await?;
-    let list = job_list().await?;
+    let list = reconcile_jobs().await?;
     let finished: String = list
         .iter()
         .filter(|j| matches!(j["state"].as_str(), Some("failed" | "succeeded")))
@@ -524,21 +401,41 @@ async fn job(State(app): Shared, Path(id): Path<String>) -> ApiResult {
     if uuid::Uuid::parse_str(&id).is_err() {
         return Err(invalid("작업 id 형식을 확인해 주세요.").into());
     }
-    reconcile_jobs().await?;
     let file = crate::jobs::jobs_dir().join(format!("{id}.json"));
-    let current: Value = read_json(&file, None).await?;
+    let mut current: Value = read_json(&file, None).await?;
     if job_scope(&current) != engine_key() {
         return Err(anyhow!("다른 엔진의 작업입니다.").into());
     }
-    if matches!(current["state"].as_str(), Some("succeeded" | "failed")) {
+    let finished = |job: &Value| matches!(job["state"].as_str(), Some("succeeded" | "failed"));
+    if !finished(&current) {
+        // Notices a worker that died; a finished job needs no such check.
+        reconcile_jobs().await?;
+        current = read_json(&file, None).await?;
+    }
+    if finished(&current) {
         app.clear();
     }
-    let log = match tokio::fs::read(crate::jobs::jobs_dir().join(format!("{id}.log"))).await {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let (log, truncated) = log_tail(&crate::jobs::jobs_dir().join(format!("{id}.log")), JOB_LOG_TAIL).await?;
+    Ok(Json(json!({ "job": current, "log": log, "logTruncated": truncated })))
+}
+
+/// The screen asks every second, and a build can write megabytes; the newest part is what it shows.
+const JOB_LOG_TAIL: u64 = 256 * 1024;
+
+/// The last `limit` bytes of a log, from the start of a line, and whether an earlier part was left out.
+async fn log_tail(file: &std::path::Path, limit: u64) -> Result<(String, bool)> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut log = match tokio::fs::File::open(file).await {
+        Ok(log) => log,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), false)),
         Err(e) => return Err(e.into()),
     };
-    Ok(Json(json!({ "job": read_json::<Value>(&file, None).await?, "log": log })))
+    let skipped = log.metadata().await?.len().saturating_sub(limit);
+    log.seek(std::io::SeekFrom::Start(skipped)).await?;
+    let mut bytes = Vec::new();
+    log.take(limit).read_to_end(&mut bytes).await?;
+    let start = if skipped > 0 { bytes.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1) } else { 0 };
+    Ok((String::from_utf8_lossy(&bytes[start..]).into_owned(), skipped > 0))
 }
 
 // Returns the vulnerabilities of a finished image scan, most severe first. Only the fields the screen shows are kept.
@@ -620,8 +517,8 @@ async fn kubernetes(State(app): Shared, Query(q): Query<HashMap<String, String>>
 async fn kubernetes_logs(Query(q): Query<HashMap<String, String>>) -> ApiResult {
     require_managed()?;
     require_ready().await?;
-    let name = q.get("name").filter(|n| Regex::new(r"^[a-z0-9][a-z0-9.-]{0,252}$").unwrap().is_match(n));
-    let namespace = q.get("namespace").filter(|n| Regex::new(r"^[a-z0-9][a-z0-9-]{0,62}$").unwrap().is_match(n));
+    let name = q.get("name").filter(|n| K8S_NAME.is_match(n));
+    let namespace = q.get("namespace").filter(|n| K8S_NAMESPACE.is_match(n));
     let (Some(name), Some(namespace)) = (name, namespace) else { return Err(invalid("Pod 이름과 네임스페이스를 확인해 주세요.").into()) };
     let cmd = runtime::kubectl(&["-n", namespace, "logs", name, "--all-containers=true", "--tail=300"]);
     Ok(Json(json!({ "text": wsl(&cmd, Opts::timeout(15)).await? })))
@@ -639,14 +536,7 @@ async fn kubeconfig() -> Result<Response, AppError> {
 async fn snapshots() -> ApiResult {
     let dir = data().join("snapshots");
     tokio::fs::create_dir_all(&dir).await?;
-    let mut rows = vec![];
-    let mut entries = tokio::fs::read_dir(&dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if entry.file_name().to_string_lossy().ends_with(".json") {
-            rows.push(read_json::<Value>(&entry.path(), None).await?);
-        }
-    }
-    Ok(Json(rows.into()))
+    Ok(Json(read_json_dir(&dir).await?.into_iter().map(|(_, row)| row).collect()))
 }
 
 async fn project_containers() -> Result<Value> {
@@ -696,7 +586,11 @@ async fn forget(State(app): Shared, Path(name): Path<String>) -> ApiResult {
     ok()
 }
 
-async fn open_external_url(Json(body): Json<Value>) -> ApiResult {
+async fn open_external_url(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, State(app): Shared, Json(body): Json<Value>) -> ApiResult {
+    // The browser that opens is this PC's. A remote screen opens the link itself when this is refused.
+    if !from_this_pc(&app, &headers, peer) {
+        return Err(invalid("이 PC에서만 기본 브라우저를 열 수 있습니다.").into());
+    }
     let url_str = body["url"].as_str().ok_or_else(|| invalid("URL을 입력해 주세요."))?;
     let parsed = url::Url::parse(url_str).map_err(|_| invalid("유효하지 않은 URL 형식입니다."))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -767,6 +661,11 @@ async fn get_remote(State(app): Shared) -> ApiResult {
     })))
 }
 
+/// Whether the request comes from a screen on this PC, not through Tailscale.
+fn from_this_pc(app: &App, headers: &HeaderMap, peer: SocketAddr) -> bool {
+    access(&access_request(headers, Some(peer)), app.port, None) == Some("http")
+}
+
 /// Saving applies at once. Only someone at this PC may change who can connect from elsewhere.
 async fn put_remote(
     State(app): Shared,
@@ -774,7 +673,7 @@ async fn put_remote(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    if access(&access_request(&headers, Some(peer)), app.port, None) != Some("http") {
+    if !from_this_pc(&app, &headers, peer) {
         return Err(anyhow!("원격 접속 설정은 이 PC에서만 바꿀 수 있습니다.").into());
     }
     let host = body["host"].as_str().unwrap_or_default();
@@ -924,8 +823,6 @@ fn routes(app: Arc<App>) -> Router {
                 }))
             }),
         )
-        .route("/api/containers/{id}/files", get(container_files).delete(delete_container_file))
-        .route("/api/containers/{id}/files/content", get(container_file).put(save_container_file))
         .route(
             "/api/containers/locks",
             get(|| async { ApiResult::Ok(Json(load_container_locks().await?)) })
@@ -952,10 +849,6 @@ fn routes(app: Arc<App>) -> Router {
         )
         .route("/api/containers/{id}/terminal", post(terminal_ticket))
         .route("/api/terminal", get(terminal_socket))
-        .route("/api/volumes/{id}/files", get(volume_files).delete(delete_volume_file))
-        .route("/api/volumes/{id}/files/content", get(volume_file).put(save_volume_file))
-        .route("/api/volumes/{id}/export", get(export_volume))
-        .route("/api/volumes/{id}/import", post(import_volume).layer(DefaultBodyLimit::max(500 * 1024 * 1024)))
         .route("/api/images/needs", get(image_needs))
         .route("/api/hub/search", get(|Query(q): Query<HashMap<String, String>>| async move {
             let term = q.get("q").map(String::as_str).unwrap_or_default();
@@ -1008,6 +901,7 @@ fn routes(app: Arc<App>) -> Router {
         .route("/api/engines/ssh-stats", get(|| async { Json(crate::ssh_gate::snapshot()) }))
         .route("/api/engines/selection/current", put(select_engine))
         .route("/api/engines/{id}", put(update_engine).delete(delete_engine))
+        .merge(crate::files::routes())
         .merge(crate::extensions::routes(app.port))
         .merge(crate::onboarding::routes());
     for kind in kinds {
@@ -1022,7 +916,8 @@ fn routes(app: Arc<App>) -> Router {
             );
     }
     let dist = root().join("dist");
-    let screens = ServeDir::new(&dist).fallback(ServeFile::new(dist.join("index.html")));
+    // The build stores a compressed copy of each script; a remote screen loads several times faster with it.
+    let screens = ServeDir::new(&dist).precompressed_br().fallback(ServeFile::new(dist.join("index.html")));
     // Unknown API paths answer in JSON; everything else is a screen of the single-page app.
     let fallback = move |req: Request| {
         let screens = screens.clone();
@@ -1063,7 +958,7 @@ fn routes(app: Arc<App>) -> Router {
 async fn recover() -> Result<()> {
     tokio::fs::create_dir_all(data()).await?;
     #[cfg(windows)]
-    if let Err(e) = crate::security::winacl::harden_owner_only_dir(&data()) {
+    if let Err(e) = crate::security::winacl::harden_owner_only_dir(data()) {
         eprintln!("데이터 폴더 ACL 적용 경고: {e}");
     }
     reconcile_jobs().await?;
@@ -1106,14 +1001,7 @@ pub async fn run_with_token(port: u16, token: String) -> Result<()> {
     LazyLock::force(&START);
     recover().await?;
     write_session_token(&token)?;
-    let app = Arc::new(App {
-        port,
-        token,
-        remote: std::sync::RwLock::new(load_remote(&remote_file())),
-        kubernetes: Mutex::new(None),
-        cache: Mutex::new(HashMap::new()),
-        completed_jobs: Mutex::new(String::new()),
-    });
+    let app = App::new(port, token, load_remote(&remote_file()));
     // The API and the extension origin are never reachable through host.docker.internal.
     crate::ports::reserve_port(port);
     crate::ports::reserve_port(port + 1);
@@ -1187,39 +1075,10 @@ mod tests {
         assert_eq!(rows[0]["fixed"], "2.0");
     }
 
-    #[test]
-    fn listings_parse_long_iso_and_busybox_formats() {
-        let out = "total 8\n\
-            drwxr-xr-x 2 root root 4096 2026-10-01 10:00 conf d\n\
-            -rw-r--r-- 1 root root 12 2026-10-01 10:00 a.txt\n\
-            -rw-r--r--    1 root     root            5 Oct  1 10:00 b.txt\n\
-            drwxr-xr-x 2 root root 4096 2026-10-01 10:00 .\n";
-        let entries = parse_ls(out, "/etc");
-        let names: Vec<_> = entries.iter().map(|e| e["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["conf d", "a.txt", "b.txt"]);
-        assert_eq!(entries[0]["path"], "/etc/conf d");
-        assert_eq!(entries[1]["size"], 12);
-    }
-
     /// axum checks route conflicts only when the router is built; catch them here, not at startup.
     #[test]
     fn router_builds_without_conflicts() {
-        let app = Arc::new(App {
-            port: 49170,
-            token: "t".into(),
-            remote: std::sync::RwLock::new(None),
-            kubernetes: Mutex::new(None),
-            cache: Mutex::new(HashMap::new()),
-            completed_jobs: Mutex::new(String::new()),
-        });
-        let _ = routes(app);
-    }
-
-    #[test]
-    fn posix_paths_never_climb_above_root() {
-        assert_eq!(normalize_posix("../../etc/passwd"), "/etc/passwd");
-        assert_eq!(normalize_posix("/a/./b/../c/"), "/a/c");
-        assert_eq!(normalize_posix(""), "/");
+        let _ = routes(App::new(49170, "t".into(), None));
     }
 
     #[test]
@@ -1248,15 +1107,7 @@ mod tests {
             host: "pc.tail.ts.net:8461".into(),
             users: ["me@example.com".into()].into(),
         };
-        let app = Arc::new(App {
-            port: 49170,
-            token: "secret-token".into(),
-            remote: std::sync::RwLock::new(Some(remote)),
-            kubernetes: Mutex::new(None),
-            cache: Mutex::new(HashMap::new()),
-            completed_jobs: Mutex::new(String::new()),
-        });
-        let router = routes(app);
+        let router = routes(App::new(49170, "secret-token".into(), Some(remote)));
         let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
 
         // Local loopback request to /api/session must be rejected with 403.
@@ -1289,17 +1140,71 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         req.extensions_mut().insert(ConnectInfo(peer));
-        let res = routes(Arc::new(App {
-            port: 49170,
-            token: "secret-token".into(),
-            remote: std::sync::RwLock::new(None),
-            kubernetes: Mutex::new(None),
-            cache: Mutex::new(HashMap::new()),
-            completed_jobs: Mutex::new(String::new()),
-        }))
-        .oneshot(req)
-        .await
-        .unwrap();
+        let res = routes(App::new(49170, "secret-token".into(), None)).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Screens that ask for the same read together share one load, and a change during it is not hidden by it.
+    #[tokio::test]
+    async fn the_cache_loads_once_and_forgets_reads_older_than_a_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let app = App::new(49170, "t".into(), None);
+        let loads = AtomicUsize::new(0);
+        let slow = || async {
+            loads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(json!(1))
+        };
+        let ttl = Duration::from_secs(60);
+        let (a, b, c) = tokio::join!(app.cached("k", ttl, slow()), app.cached("k", ttl, slow()), app.cached("k", ttl, slow()));
+        assert!([a, b, c].into_iter().all(|v| v.is_ok_and(|v| v == 1)));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        let failing = || async {
+            loads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            bail!("down")
+        };
+        let (a, b) = tokio::join!(app.cached("f", ttl, failing()), app.cached("f", ttl, failing()));
+        assert!(a.is_err() && b.is_err());
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+
+        let (_, ()) = tokio::join!(app.cached("old", ttl, slow()), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            app.clear();
+        });
+        assert_eq!(app.cached("old", ttl, async { Ok(json!(2)) }).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_long_job_log_returns_its_last_whole_lines() {
+        let file = std::env::temp_dir().join(format!("naru-log-{}.log", uuid::Uuid::new_v4()));
+        assert_eq!(log_tail(&file, 10).await.unwrap(), (String::new(), false));
+        std::fs::write(&file, "first line\nsecond\nthird\n").unwrap();
+        assert_eq!(log_tail(&file, 1000).await.unwrap(), ("first line\nsecond\nthird\n".into(), false));
+        assert_eq!(log_tail(&file, 10).await.unwrap(), ("third\n".into(), true));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The download address goes without the token, but not without a valid ticket or from another site.
+    #[tokio::test]
+    async fn volume_downloads_need_a_ticket_and_screens_carry_a_policy() {
+        use tower::ServiceExt;
+        let get = |path: &str, site: &'static str, host: &'static str| {
+            let mut req = Request::get(path).header("host", host).header("sec-fetch-site", site).body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo::<SocketAddr>("127.0.0.1:50000".parse().unwrap()));
+            routes(App::new(49170, "secret-token".into(), None)).oneshot(req)
+        };
+        let path = "/api/volume-download?ticket=nope";
+        let refused = get(path, "same-origin", "127.0.0.1:49170").await.unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(refused.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+        assert_ne!(get(path, "cross-site", "127.0.0.1:49170").await.unwrap().status(), StatusCode::OK);
+        assert_ne!(get(path, "same-origin", "evil.example.com").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(get("/api/volumes/data/export", "same-origin", "127.0.0.1:49170").await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+        let policy = content_policy(49170);
+        assert!(policy.contains("script-src 'self';") && policy.contains("frame-src http://*.localhost:49171;"));
+        assert!(!policy.contains("unsafe-eval"));
     }
 }

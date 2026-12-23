@@ -1,4 +1,3 @@
-import { engineStorageKey } from '../api.js';
 import { t, useLocale } from '../i18n.js';
 import React, { createContext, useContext, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
@@ -34,7 +33,7 @@ import {
   containerName,
 } from '../ui.jsx';
 import { cn, tw } from '../tw.js';
-import { api } from '../api.js';
+import { api, downloadVolume, engineStorageKey } from '../api.js';
 import { Modal } from '../components/Modal/Modal.jsx';
 import { PruneConfirmModal } from '../components/PruneConfirmModal.jsx';
 import { ResourceFileExplorer } from '../components/ContainerFileExplorer.jsx';
@@ -283,9 +282,7 @@ function Resources({ kind }) {
                   icon={Download}
                   label={t('{0} 백업 다운로드 (.tar.gz)', [r.Name])}
                   disabled={busy}
-                  onClick={() =>
-                    window.open(`/api/volumes/${encodeURIComponent(r.Name)}/export`, '_blank')
-                  }
+                  onClick={() => downloadVolume(r.Name).catch(notify)}
                 />
               </>
             )}

@@ -12,20 +12,5 @@
 @keyframes boot-run{from{transform:translateX(-100%)}to{transform:translateX(250%)}}
 @media (prefers-reduced-motion:reduce){#boot .bar::after{animation:none;width:100%;opacity:.6}}
 </style>
-<script>
-window.__setBootStatus = function(msg, isError) {
-  var el = document.getElementById('boot-debug');
-  if (el) {
-    el.innerText = msg;
-    if (isError) el.style.color = '#f87171';
-  }
-};
-window.addEventListener('error', function(e) {
-  window.__setBootStatus('오류: ' + (e.message || e), true);
-});
-window.addEventListener('unhandledrejection', function(e) {
-  var r = e.reason;
-  window.__setBootStatus('비동기 오류: ' + (r && (r.message || r.error) ? (r.message || r.error) : r), true);
-});
-</script>
+<script src="/boot.js"></script>
 </head><body><div id="root"><div id="boot" role="status" aria-label="Naru"><div class="box"><div class="mark">Naru</div><div class="bar"></div><div class="text">Naru를 준비하는 중</div><div id="boot-debug">브라우저 스크립트 로딩 중...</div></div></div></div><script type="module" src="/src/main.jsx"></script></body></html>

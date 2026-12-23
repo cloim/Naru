@@ -88,7 +88,7 @@ For an image that is already on the engine, Naru reads its start script before t
 | --- | --- |
 | General | Configuration such as image, ports, environment variables, volumes and mounts, network and restart policy, and editing it |
 | Logs and resources | Log search, auto-scroll and copy, CPU, memory and network use for the last 5 minutes, high usage warnings |
-| Files | Browse folders, view and edit text files, upload and download |
+| Files | Browse folders, view and edit text files, upload and download files of any type |
 | Terminal | Interactive terminal inside the container |
 
 The project window shows the services in a project and how they connect, and starts, stops or restarts them together. When the original Compose file is available, it also supports `up`, `down`, `pull`, `build` and editing the file. New Compose files are saved to `compose\<name>\compose.yaml` in the data folder. The project list is kept in `projects.json`, so a project can be run again after `down`.
@@ -119,7 +119,7 @@ Layer analysis shows the size and share of each build step. Vulnerability scanni
 
 ### Volumes and networks
 
-Volumes hold data that must survive replacing a container. Browse their contents and edit text files in the file explorer. The backup button on a volume row downloads a `.tar.gz`, and the restore action in the file explorer uploads an archive. Restoring overwrites existing files at the same paths, so back up what you need first.
+Volumes hold data that must survive replacing a container. Browse their contents and edit text files in the file explorer. The backup button on a volume row downloads a `.tar.gz`, and the restore action in the file explorer uploads an archive (`.tar.gz` or `.tar`), keeping file owners and permissions. Restoring overwrites existing files at the same paths, so back up what you need first.
 
 The Networks screen shows the IP and MAC addresses of connected containers. Pick a source container and a destination to diagnose Ping or TCP port connectivity. The commands run inside the source container.
 
@@ -133,7 +133,7 @@ Start local k3s on the Kubernetes screen and browse resources by kind and namesp
 
 ### Snapshots and extensions
 
-A snapshot exports the Naru WSL distribution while it is stopped. Taking one while it runs restarts the engine after the backup. Restoring backs up the current distribution separately and replaces it with the saved data. The source data of bind-mounted Windows folders lives outside the distribution, so back it up separately.
+A snapshot exports the Naru WSL distribution while it is stopped. Taking one while it runs restarts the engine after the backup. Restoring first backs up the current distribution, adds that backup to the snapshot list as `복원 전 자동 백업` (automatic backup before restore), and then replaces the distribution with the saved data. Delete the backup from the list once you no longer need it. The source data of bind-mounted Windows folders lives outside the distribution, so back it up separately.
 
 Extensions install from OCI images and, depending on the package, provide a UI, a VM service and Windows executables. Each extension UI is isolated on its own localhost origin. Installation asks for a `TRUST` confirmation. Extensions can run with access to the engine and the host, so install only images you trust. Extension UIs open on the PC running Naru.
 
@@ -225,7 +225,7 @@ The screens use React and Tailwind CSS v4. The theme is in `src/tailwind.css`, s
 
 Current limits to keep in mind:
 
-- File upload and download in the file explorer handle text. Use archive backup and restore for whole volumes.
+- The file explorer uploads and downloads single files up to 100 MB and edits files up to 10 MB. Use archive backup and restore for larger files and whole volumes.
 - Image TARs hold runnable packages. Back up database files and uploaded data from where they actually live, such as volumes.
 - Trivy database downloads and full extension SDK compatibility need more verification. Corporate certificates and VPNs, integration with other WSL distributions, and recovery after version changes should be checked in each environment.
 - Supported environments are Windows and WSL 2. SSH remote engines target Linux servers where the Docker CLI is available.

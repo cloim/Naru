@@ -6,12 +6,17 @@ pub(super) static WAKE: Notify = Notify::const_new();
 
 // Only queue admission and reservation share this lock. OS releases it on exit.
 pub(crate) async fn queue_lock() -> Result<File> {
+    file_lock(&data().join("queue.lock")).await
+}
+
+/// An exclusive lock between this process and the job workers, held while the returned file is open.
+pub(crate) async fn file_lock(path: &std::path::Path) -> Result<File> {
     let file = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(data().join("queue.lock"))?;
+        .open(path)?;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
