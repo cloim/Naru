@@ -178,23 +178,54 @@ pub async fn pipe_relay(socket: TcpStream, target: &str) -> Option<TcpStream> {
     }
 }
 
+const ACCEPT_RETRY: Duration = Duration::from_millis(200);
+
+/// The next connection. A failed accept (a client gone already, or handles used up) is not the listener's end.
+pub async fn accept(listener: &TcpListener) -> TcpStream {
+    loop {
+        match listener.accept().await {
+            Ok((socket, _)) => return socket,
+            Err(e) => {
+                eprintln!("연결 수락 오류: {e}");
+                tokio::time::sleep(ACCEPT_RETRY).await;
+            }
+        }
+    }
+}
+
 fn open_udp_loop(socket: Arc<UdpSocket>, target: String) -> JoinHandle<()> {
     tokio::spawn(async move {
         let sessions: Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>> = Default::default();
         let mut buf = vec![0u8; 65535];
-        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+        loop {
+            let (n, peer) = match socket.recv_from(&mut buf).await {
+                Ok(received) => received,
+                // Windows reports WSAECONNRESET here when an earlier reply reached a client that had closed its
+                // port. It says nothing about this socket, so every other client must keep working.
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::ConnectionReset {
+                        eprintln!("UDP 포트 전달 수신 오류: {e}");
+                        tokio::time::sleep(ACCEPT_RETRY).await;
+                    }
+                    continue;
+                }
+            };
             if n == 0 || n > u16::MAX as usize {
                 continue;
             }
-            let packet = buf[..n].to_vec();
+            let mut packet = buf[..n].to_vec();
             let existing = sessions.lock().unwrap().get(&peer).cloned();
             if let Some(tx) = existing {
-                if tx.try_send(packet.clone()).is_ok() {
-                    continue;
+                match tx.try_send(packet) {
+                    // A full queue drops the packet, as UDP does, rather than replacing the live session.
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+                    Err(mpsc::error::TrySendError::Closed(unsent)) => packet = unsent,
                 }
             }
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
             let _ = tx.try_send(packet);
+            // Weak, so the session's own cleanup does not keep its queue open.
+            let session = tx.downgrade();
             sessions.lock().unwrap().insert(peer, tx);
             let socket_reply = socket.clone();
             let target_clone = target.clone();
@@ -230,13 +261,25 @@ fn open_udp_loop(socket: Arc<UdpSocket>, target: String) -> JoinHandle<()> {
                                 let _ = socket_reply.send_to(&payload[..len], peer).await;
                             }
                         });
+                        let (stop_send, stop_recv) = (send_task.abort_handle(), recv_task.abort_handle());
                         tokio::select! {
                             _ = send_task => {}
                             _ = recv_task => {}
                         }
+                        // Dropping a JoinHandle leaves its task running, holding the agent connection open.
+                        stop_send.abort();
+                        stop_recv.abort();
                     }
                 }
-                sessions_cleanup.lock().unwrap().remove(&peer);
+                // A newer session for the same client may have taken the entry.
+                let mut sessions = sessions_cleanup.lock().unwrap();
+                let ours = match (sessions.get(&peer), session.upgrade()) {
+                    (Some(current), Some(session)) => current.same_channel(&session),
+                    _ => false,
+                };
+                if ours {
+                    sessions.remove(&peer);
+                }
             });
         }
     })
@@ -258,7 +301,8 @@ fn open(state: &mut State, port: u16, proto: Proto, target: String) {
                 });
                 match std_listener.and_then(TcpListener::from_std) {
                     Ok(listener) => forward.tasks.push(tokio::spawn(async move {
-                        while let Ok((socket, _)) = listener.accept().await {
+                        loop {
+                            let socket = accept(&listener).await;
                             let target = target.clone();
                             tokio::spawn(async move {
                                 if let Some(upstream) = relay_socket(&target).await {
@@ -552,5 +596,24 @@ mod tests {
         let valid = valid_targets(&items);
         release_port(49171);
         assert_eq!(valid, vec![(18080, Proto::Tcp, "127.0.0.1:18080".into())]);
+    }
+
+    /// A client that closes before its reply arrives makes Windows fail the next receive on the shared socket.
+    #[tokio::test]
+    async fn a_udp_forward_survives_a_client_that_left() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let address = socket.local_addr().unwrap();
+        let task = open_udp_loop(socket.clone(), "127.0.0.1:9".into());
+        let gone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let gone_address = gone.local_addr().unwrap();
+        drop(gone);
+        for _ in 0..3 {
+            let _ = socket.send_to(b"late reply", gone_address).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        UdpSocket::bind("127.0.0.1:0").await.unwrap().send_to(b"hello", address).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        task.abort();
     }
 }

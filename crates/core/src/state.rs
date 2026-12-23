@@ -290,6 +290,23 @@ pub async fn atomic_json<T: Serialize + ?Sized>(file: &Path, value: &T) -> Resul
     Ok(())
 }
 
+/// Every readable `*.json` record of a folder. One damaged file is reported and skipped, not the whole list.
+pub async fn read_json_dir(dir: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>> {
+    let mut rows = vec![];
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        match read_json(&path, None).await {
+            Ok(row) => rows.push((path, row)),
+            Err(e) => eprintln!("기록을 읽을 수 없어 건너뜁니다: {e:#}"),
+        }
+    }
+    Ok(rows)
+}
+
 /// Reads JSON; a missing file returns `fallback` when given, any other failure is an error.
 pub async fn read_json<T: DeserializeOwned>(file: &Path, fallback: Option<T>) -> Result<T> {
     match tokio::fs::read(file).await {
@@ -347,5 +364,17 @@ mod tests {
         );
         let remote = Proxy { http: "http://proxy.example.com:8080".into(), https: "".into(), no_proxy: "".into() };
         assert_eq!(container_proxy_config(&remote).unwrap()["httpProxy"], "http://proxy.example.com:8080");
+    }
+
+    #[tokio::test]
+    async fn one_damaged_record_does_not_hide_the_others() {
+        let dir = std::env::temp_dir().join(format!("naru-records-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), "{\"id\":1}").unwrap();
+        std::fs::write(dir.join("b.json"), "{\"id\":").unwrap();
+        std::fs::write(dir.join("c.tar"), "x").unwrap();
+        let rows = read_json_dir(&dir).await.unwrap();
+        assert_eq!(rows.iter().map(|(_, row)| row["id"].clone()).collect::<Vec<_>>(), [json!(1)]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

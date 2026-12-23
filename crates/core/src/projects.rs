@@ -262,7 +262,7 @@ async fn drop_record(name: &str) -> Result<()> {
 
 async fn drop_record_at(registry: &Path, managed_dir: &Path, name: &str) -> Result<()> {
     let _guard = REGISTRY_LOCK.lock().await;
-    let mut known: BTreeMap<String, Known> = read_json(&registry, Some(BTreeMap::new())).await?;
+    let mut known: BTreeMap<String, Known> = read_json(registry, Some(BTreeMap::new())).await?;
     if known.get(name).is_some_and(|k| k.managed) {
         // A folder left behind is listed again as a project, so a failed removal is reported.
         match tokio::fs::remove_dir_all(managed_dir.join(name)).await {
@@ -273,7 +273,7 @@ async fn drop_record_at(registry: &Path, managed_dir: &Path, name: &str) -> Resu
         }
     }
     known.remove(name);
-    atomic_json(&registry, &known).await
+    atomic_json(registry, &known).await
 }
 
 pub async fn forget_project(name: &str, containers: &Value) -> Result<()> {

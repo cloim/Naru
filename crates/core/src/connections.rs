@@ -1,12 +1,11 @@
 //! Remote engine profiles reached over SSH, stored in engines.json.
 use crate::context::{target, Target};
-use crate::runner::{checked, run, Opts, Output};
+use crate::runner::{checked, run_raw, Opts, RawOutput};
 use crate::ssh_gate;
 use crate::state::{atomic_json, read_json};
 use anyhow::{bail, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,21 +78,15 @@ pub async fn connections() -> Result<Connections> {
     read_json(&file(), Some(Connections { selected: "local".into(), profiles: vec![] })).await
 }
 
-static WRITING: AtomicBool = AtomicBool::new(false);
+/// One change at a time. A guard, not a flag: a request cancelled midway releases it.
+static WRITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn change_connections(change: impl FnOnce(&mut Connections) -> Result<()>) -> Result<Connections> {
-    if WRITING.swap(true, Ordering::SeqCst) {
-        bail!("연결 설정 저장 중입니다. 다시 시도해 주세요.");
-    }
-    let result = async {
-        let mut cfg = connections().await?;
-        change(&mut cfg)?;
-        atomic_json(&file(), &cfg).await?;
-        Ok(cfg)
-    }
-    .await;
-    WRITING.store(false, Ordering::SeqCst);
-    result
+    let _writing = WRITING.lock().await;
+    let mut cfg = connections().await?;
+    change(&mut cfg)?;
+    atomic_json(&file(), &cfg).await?;
+    Ok(cfg)
 }
 
 pub async fn resolve_target(id: &str) -> Result<Target> {
@@ -181,7 +174,7 @@ pub fn endpoint_label(profile: &Target) -> String {
 
 /// Runs one command over SSH through the endpoint's gate: it waits for a command slot, is refused while
 /// the gate backs off, and a failed login (ssh exits 255, or never finishes) extends the backoff.
-pub async fn ssh_output(profile: &Target, remote: &[String], opts: Opts) -> Result<Output> {
+pub async fn ssh_raw(profile: &Target, remote: &[String], opts: Opts) -> Result<RawOutput> {
     let gate = ssh_gate::endpoint(&endpoint_key(profile), &endpoint_label(profile));
     let argv = ssh_args(profile, remote)?;
     gate.admit()?;
@@ -189,10 +182,11 @@ pub async fn ssh_output(profile: &Target, remote: &[String], opts: Opts) -> Resu
     // Another command may have failed while this one waited.
     gate.admit()?;
     let _login = gate.started();
-    let result = run("ssh.exe", &argv, opts).await;
+    let result = run_raw("ssh.exe", &argv, opts).await;
     match &result {
         Ok(output) if output.code == Some(255) => {
-            gate.failed(if output.stderr.is_empty() { "ssh 연결 실패 (255)" } else { &output.stderr });
+            let reason = String::from_utf8_lossy(&output.stderr);
+            gate.failed(if reason.trim().is_empty() { "ssh 연결 실패 (255)" } else { reason.trim() });
         }
         Ok(_) => gate.succeeded(),
         Err(e) => {
@@ -203,7 +197,7 @@ pub async fn ssh_output(profile: &Target, remote: &[String], opts: Opts) -> Resu
 }
 
 pub async fn remote_command(cmd: &[String], opts: Opts) -> Result<String> {
-    checked("ssh.exe", ssh_output(&target(), cmd, opts).await?)
+    checked("ssh.exe", ssh_raw(&target(), cmd, opts).await?.into())
 }
 
 #[cfg(test)]

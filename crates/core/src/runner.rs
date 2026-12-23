@@ -68,6 +68,20 @@ pub struct Output {
     pub stderr: String,
 }
 
+/// Exit code and output bytes exactly as the process wrote them, for file contents.
+#[derive(Debug)]
+pub struct RawOutput {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl From<RawOutput> for Output {
+    fn from(raw: RawOutput) -> Output {
+        Output { code: raw.code, stdout: clean(&raw.stdout), stderr: clean(&raw.stderr) }
+    }
+}
+
 fn clean(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace('\0', "").trim().to_string()
 }
@@ -344,8 +358,15 @@ pub fn hidden(exe: &str) -> Command {
     cmd
 }
 
-/// Runs a command to completion and returns its exit code and output, whatever the code.
+/// Runs a command to completion and returns its exit code and output as trimmed text, whatever the code.
 pub async fn run(exe: &str, args: &[String], opts: Opts) -> Result<Output> {
+    Ok(run_raw(exe, args, opts).await?.into())
+}
+
+/// Like [`run`], but keeps the output bytes untouched.
+pub async fn run_raw(exe: &str, args: &[String], mut opts: Opts) -> Result<RawOutput> {
+    // Taken out first: the output pumps below clone `opts`, which must not copy a large upload.
+    let input = opts.input.take();
     let mut cmd = hidden(exe);
     cmd.args(args)
         .stdin(Stdio::piped())
@@ -365,7 +386,6 @@ pub async fn run(exe: &str, args: &[String], opts: Opts) -> Result<Output> {
         on_spawn(pid);
     }
     let mut stdin = child.take_stdin().ok_or_else(|| anyhow!("{} 표준 입력 파이프를 열 수 없습니다.", tool_name(exe)))?;
-    let input = opts.input.clone();
     tokio::spawn(async move {
         if let Some(input) = input {
             let _ = stdin.write_all(&input).await;
@@ -435,8 +455,8 @@ pub async fn run(exe: &str, args: &[String], opts: Opts) -> Result<Output> {
         child.kill_and_wait().await;
         bail!("출력 크기 제한을 초과했습니다.");
     }
-    let s = shared.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(Output { code: status.code(), stdout: clean(&s.0), stderr: clean(&s.1) })
+    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(RawOutput { code: status.code(), stdout: std::mem::take(&mut s.0), stderr: std::mem::take(&mut s.1) })
 }
 
 /// Runs a command and returns trimmed stdout; a non-zero exit becomes an error carrying its output.
@@ -518,6 +538,23 @@ pub async fn wsl(cmd: &[String], opts: Opts) -> Result<String> {
     let mut all = args(["--distribution", DISTRO, "--user", "root", "--exec"]);
     all.extend_from_slice(cmd);
     command("wsl.exe", &all, opts).await
+}
+
+/// Like [`wsl`], but returns stdout byte for byte.
+pub async fn wsl_bytes(cmd: &[String], opts: Opts) -> Result<Vec<u8>> {
+    local_only()?;
+    assert_distro_available()?;
+    let mut all = args(["--distribution", DISTRO, "--user", "root", "--exec"]);
+    all.extend_from_slice(cmd);
+    checked_bytes("wsl.exe", run_raw("wsl.exe", &all, opts).await?)
+}
+
+/// Stdout bytes of a finished command, or the same error as [`checked`].
+pub fn checked_bytes(exe: &str, output: RawOutput) -> Result<Vec<u8>> {
+    if output.code == Some(0) {
+        return Ok(output.stdout);
+    }
+    checked(exe, output.into()).map(String::into_bytes)
 }
 
 pub async fn wsl_sh(script: &str, opts: Opts) -> Result<String> {

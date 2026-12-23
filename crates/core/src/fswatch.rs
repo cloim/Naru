@@ -303,7 +303,7 @@ mod watcher {
             let (next, action, name_len) = (u32_at(offset) as usize, u32_at(offset + 4), u32_at(offset + 8) as usize);
             let start = offset + 12;
             let Some(raw) = bytes.get(start..start + name_len) else { break };
-            let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
             out.push((action, String::from_utf16_lossy(&units)));
             if next == 0 {
                 break;
@@ -374,7 +374,7 @@ mod tests {
         bytes.extend(&b);
         let len = bytes.len();
         bytes.resize(len.div_ceil(4) * 4, 0);
-        let buf: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let buf: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         assert_eq!(watcher::entries(&buf, len), [(3, "a.js".to_string()), (1, "b".to_string())]);
     }
 
@@ -394,6 +394,8 @@ mod tests {
         let mut perms = std::fs::metadata(dir.join("a.txt")).unwrap().permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(dir.join("a.txt"), perms.clone()).unwrap();
+        // A Windows-only test: here this clears the read-only attribute and grants nobody anything.
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(dir.join("a.txt"), perms).unwrap();
         std::fs::write(dir.join("node_modules").join("x.js"), "skip").unwrap();

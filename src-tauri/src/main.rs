@@ -92,7 +92,7 @@ fn show(app: &AppHandle) {
         .center()
         .maximized(setup)
         .background_color(tauri::window::Color(22, 61, 53, 255))
-        .initialization_script(&token_init_script(expected_port, session_token()))
+        .initialization_script(token_init_script(expected_port, session_token()))
         .on_navigation(move |url| {
             url.scheme() == "data"
                 || url.as_str() == "about:blank"
@@ -284,7 +284,7 @@ fn main() {
                     } => {
                         let stale = last_check_tray
                             .lock()
-                            .map(|last| last.map_or(true, |at| at.elapsed() >= UPDATE_STALE_AFTER))
+                            .map(|last| last.is_none_or(|at| at.elapsed() >= UPDATE_STALE_AFTER))
                             .unwrap_or(true);
                         if stale {
                             let item = update_item_tray.clone();

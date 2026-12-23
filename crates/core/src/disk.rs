@@ -383,7 +383,6 @@ mod elevated_ipc {
     ) -> i32 {
         use std::io::Read;
         use std::os::windows::fs::OpenOptionsExt;
-        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
 
         if !valid_pipe_name(pipe_name) {
@@ -399,7 +398,7 @@ mod elevated_ipc {
             return 1;
         };
         // Verify that the pipe server process belongs to the current user, Administrators, or SYSTEM.
-        if crate::security::winacl::verify_pipe_server_is_trusted(file.as_raw_handle() as _).is_err() {
+        if crate::security::winacl::verify_pipe_server_is_trusted(&file).is_err() {
             return 1;
         }
         let Ok(mut writer) = file.try_clone() else {

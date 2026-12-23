@@ -4,7 +4,7 @@
 //! A remote engine is reached over SSH, and Windows OpenSSH has no ControlMaster: every ssh.exe is a full
 //! login. So Docker API calls share a few long-lived `docker system dial-stdio` connections with HTTP
 //! keep-alive, at most REMOTE_CONNECTIONS per endpoint; further requests wait for one instead of logging in.
-use crate::connections::{endpoint_key, endpoint_label, remote_command, ssh_args, ssh_output};
+use crate::connections::{endpoint_key, endpoint_label, remote_command, ssh_args, ssh_raw};
 use crate::context::{remote_target, target, Target};
 use crate::runner::{args, assert_distro_available, hidden, wsl, Opts, TreeChild};
 use crate::runtime::require_ready;
@@ -352,13 +352,15 @@ impl Pool {
             let outcome = tokio::time::timeout_at(deadline, exchange(&mut conn.sender, request(method, route, body)?)).await;
             let timed_out = outcome.is_err();
             let error = match outcome {
-                Ok(Ok(reply)) => {
+                Ok(Ok((status, data))) => {
                     if let (true, Some(gate)) = (fresh, &gate) {
                         gate.succeeded();
                     }
+                    // The rest of an oversized body is still on the wire, so its connection is not reused.
+                    let Some(data) = data else { bail!("응답 크기 제한 초과") };
                     slot.put_idle(conn);
                     self.ensure_sweeper();
-                    return Ok(reply);
+                    return Ok((status, data));
                 }
                 Ok(Err(e)) => conn.reason(e.to_string()).await,
                 Err(_) => match conn.reason(String::new()).await {
@@ -379,12 +381,18 @@ impl Pool {
     }
 }
 
-async fn exchange(sender: &mut Sender, request: hyper::Request<Full<Bytes>>) -> Result<(StatusCode, Bytes)> {
+const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// One request and its whole body, or None for a body that passes RESPONSE_LIMIT.
+async fn exchange(sender: &mut Sender, request: hyper::Request<Full<Bytes>>) -> Result<(StatusCode, Option<Bytes>)> {
     sender.ready().await?;
     let response = sender.send_request(request).await?;
     let status = response.status();
-    let data = response.into_body().collect().await?.to_bytes();
-    Ok((status, data))
+    match http_body_util::Limited::new(response.into_body(), RESPONSE_LIMIT).collect().await {
+        Ok(body) => Ok((status, Some(body.to_bytes()))),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => Ok((status, None)),
+        Err(e) => Err(anyhow!(e)),
+    }
 }
 
 fn request(method: &str, route: &str, body: Option<&Value>) -> Result<hyper::Request<Full<Bytes>>> {
@@ -410,9 +418,6 @@ fn error_message(status: StatusCode, data: &[u8]) -> String {
 /// A Docker API call returning the raw body, e.g. multiplexed logs.
 pub async fn docker_bytes(method: &str, route: &str, timeout: Duration) -> Result<Bytes> {
     let (status, data) = POOL.fetch(&target(), method, route, None, timeout).await?;
-    if data.len() > 16 * 1024 * 1024 {
-        bail!("응답 크기 제한 초과");
-    }
     if status.as_u16() >= 400 {
         bail!(error_message(status, &data));
     }
@@ -426,9 +431,6 @@ pub async fn docker(method: &str, route: &str, body: Option<&Value>) -> Result<V
 
 pub async fn docker_with(method: &str, route: &str, body: Option<&Value>, timeout: Duration) -> Result<Value> {
     let (status, data) = POOL.fetch(&target(), method, route, body, timeout).await?;
-    if data.len() > 16 * 1024 * 1024 {
-        bail!("응답 크기 제한 초과");
-    }
     if status.as_u16() >= 400 {
         bail!(error_message(status, &data));
     }
@@ -471,16 +473,26 @@ pub async fn cli_in(cmd: &[String], opts: Opts, namespace: Option<&str>) -> Resu
 
 /// Like `cli_in`, but returns the exit code and both streams whatever the code.
 pub async fn cli_output(cmd: &[String], opts: Opts, namespace: Option<&str>) -> Result<crate::runner::Output> {
+    Ok(cli_raw(cmd, opts, namespace).await?.into())
+}
+
+/// Stdout of an engine CLI command byte for byte, for file contents.
+pub async fn cli_bytes(cmd: &[String], opts: Opts) -> Result<Vec<u8>> {
+    let exe = if remote_target() { "ssh.exe" } else { "wsl.exe" };
+    crate::runner::checked_bytes(exe, cli_raw(cmd, opts, None).await?)
+}
+
+async fn cli_raw(cmd: &[String], opts: Opts, namespace: Option<&str>) -> Result<crate::runner::RawOutput> {
     if remote_target() {
         let mut remote = args(["docker"]);
         remote.extend_from_slice(cmd);
-        return ssh_output(&target(), &remote, opts).await;
+        return ssh_raw(&target(), &remote, opts).await;
     }
     crate::context::local_only()?;
     assert_distro_available()?;
     let mut all = args(["--distribution", DISTRO, "--user", "root", "--exec"]);
     all.extend(cli_argv(cmd, namespace).await?);
-    crate::runner::run("wsl.exe", &all, opts).await
+    crate::runner::run_raw("wsl.exe", &all, opts).await
 }
 
 /// The command line inside naru for the configured engine.
@@ -488,7 +500,8 @@ async fn cli_argv(cmd: &[String], namespace: Option<&str>) -> Result<Vec<String>
     require_ready().await?;
     let cfg = settings().await?;
     let namespace = namespace.map(String::from).unwrap_or(cfg.namespace.clone());
-    if !Regex::new(r"^[a-zA-Z0-9_.-]{1,64}$").unwrap().is_match(&namespace) {
+    static NAMESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_.-]{1,64}$").unwrap());
+    if !NAMESPACE.is_match(&namespace) {
         bail!("containerd 네임스페이스 형식이 잘못되었습니다.");
     }
     let mut all = if cfg.engine == "moby" {
@@ -535,6 +548,25 @@ fn parse_labels(raw: &Value) -> Value {
     }
 }
 
+/// nerdctl prints published ports as text ("127.0.0.1:8080->80/tcp, ..."); the screens expect Docker's list.
+fn parse_ports(raw: &Value) -> Value {
+    let range = |s: &str| -> Option<(u16, u16)> {
+        let (from, to) = s.split_once('-').unwrap_or((s, s));
+        Some((from.parse().ok()?, to.parse().ok()?))
+    };
+    let mut ports = vec![];
+    for part in raw.as_str().unwrap_or_default().split(',').map(str::trim) {
+        let Some((host, container)) = part.split_once("->") else { continue };
+        let (container, protocol) = container.split_once('/').unwrap_or((container, "tcp"));
+        let Some((ip, public)) = host.rsplit_once(':') else { continue };
+        let (Some(public), Some(private)) = (range(public), range(container)) else { continue };
+        for (public, private) in (public.0..=public.1).zip(private.0..=private.1) {
+            ports.push(json!({ "IP": ip, "PublicPort": public, "PrivatePort": private, "Type": protocol }));
+        }
+    }
+    ports.into()
+}
+
 pub async fn list(kind: &str) -> Result<Value> {
     require_ready().await?;
     let cfg = settings().await?;
@@ -557,7 +589,7 @@ pub async fn list(kind: &str) -> Result<Value> {
                 json!({
                     "Id": x["ID"], "Names": [x["Names"]], "Image": x["Image"],
                     "State": if status.starts_with("Up") { "running" } else { "exited" },
-                    "Status": x["Status"], "Ports": [], "Command": x["Command"], "Labels": {},
+                    "Status": x["Status"], "Ports": parse_ports(&x["Ports"]), "Command": x["Command"], "Labels": parse_labels(&x["Labels"]),
                 })
             })
             .collect(),
@@ -630,10 +662,12 @@ pub async fn container_action(id: &str, action: &str, log: &crate::runner::Log) 
 }
 
 pub async fn logs(id: &str, tail: u32) -> Result<String> {
-    // Screens poll logs; for a remote engine the API rides a pooled connection instead of one login per poll.
-    if remote_target() {
+    // Screens poll logs: the API rides a pooled connection instead of one login or wsl.exe process per poll.
+    require_ready().await?;
+    if settings().await?.engine == "moby" {
         let route = format!("/containers/{}/logs?stdout=1&stderr=1&timestamps=1&tail={tail}", encode(id));
-        return Ok(decode_docker_stream(&docker_bytes("GET", &route, Duration::from_secs(15)).await?));
+        let text = decode_docker_stream(&docker_bytes("GET", &route, Duration::from_secs(15)).await?);
+        return Ok(text.trim_end().to_string());
     }
     cli(&args(["logs", "--timestamps", "--tail", &tail.to_string(), id]), Opts { combine: true, ..Opts::timeout(15) }).await
 }
@@ -655,6 +689,18 @@ pub fn decode_docker_stream(buffer: &[u8]) -> String {
 
 fn short(id: &str) -> String {
     id.trim_start_matches("sha256:").chars().take(12).collect()
+}
+
+/// Volume and network names the containers use. nerdctl keeps the network names in a label; its NetworkSettings
+/// lists interfaces ("unknown-eth0") instead.
+fn containerd_used(inspected: &Value) -> std::collections::HashSet<String> {
+    let mut used = std::collections::HashSet::new();
+    for c in inspected.as_array().into_iter().flatten() {
+        used.extend(c["Mounts"].as_array().into_iter().flatten().filter_map(|m| m["Name"].as_str().map(String::from)));
+        let networks = c["Config"]["Labels"]["nerdctl/networks"].as_str().unwrap_or("[]");
+        used.extend(serde_json::from_str::<Vec<String>>(networks).unwrap_or_default());
+    }
+    used
 }
 
 pub async fn prune_preview(kind: &str) -> Result<Value> {
@@ -745,7 +791,7 @@ pub async fn prune_preview(kind: &str) -> Result<Value> {
                     .collect()
             }
             "containers" => {
-                let locks = crate::containers::load_container_locks().await.unwrap_or_default();
+                let locks = crate::containers::load_container_locks().await?;
                 let mut preview_items = Vec::new();
                 for c in &containers {
                     let running = c["State"] == "running"
@@ -765,7 +811,7 @@ pub async fn prune_preview(kind: &str) -> Result<Value> {
                     }
                 }
                 let container_val = Value::Array(containers.clone());
-                let project_list = crate::projects::list_projects(&container_val).await.unwrap_or_default();
+                let project_list = crate::projects::list_projects(&container_val).await?;
                 for proj in project_list {
                     let members = crate::projects::members(&container_val, &proj.name);
                     if members.is_empty() {
@@ -791,6 +837,15 @@ pub async fn prune_preview(kind: &str) -> Result<Value> {
     let containers = list("containers").await?;
     let items = list(kind).await?;
     let items = items.as_array().cloned().unwrap_or_default();
+    let ids: Vec<String> = containers.as_array().into_iter().flatten().filter_map(|c| c["Id"].as_str().map(String::from)).collect();
+    let used = if ["volumes", "networks"].contains(&kind) && !ids.is_empty() {
+        let mut cmd = args(["container", "inspect"]);
+        cmd.extend(ids);
+        containerd_used(&serde_json::from_str(&cli(&cmd, Opts::default()).await?)?)
+    } else {
+        Default::default()
+    };
+    let unused = |item: &Value| !used.contains(item["Name"].as_str().unwrap_or_default());
     Ok(match kind {
         "images" => {
             let used: std::collections::HashSet<String> =
@@ -805,14 +860,14 @@ pub async fn prune_preview(kind: &str) -> Result<Value> {
                 })
                 .collect()
         }
-        "volumes" => items.into_iter().map(|v| json!({ "name": v["Name"], "driver": v["Driver"].as_str().unwrap_or("local") })).collect(),
+        "volumes" => items.into_iter().filter(unused).map(|v| json!({ "name": v["Name"], "driver": v["Driver"].as_str().unwrap_or("local") })).collect(),
         "networks" => items
             .into_iter()
-            .filter(|n| !["bridge", "host", "none"].contains(&n["Name"].as_str().unwrap_or_default()))
+            .filter(|n| !["bridge", "host", "none"].contains(&n["Name"].as_str().unwrap_or_default()) && unused(n))
             .map(|n| json!({ "id": n["Id"].as_str().unwrap_or_default().chars().take(12).collect::<String>(), "name": n["Name"], "driver": n["Driver"] }))
             .collect(),
         "containers" => {
-            let locks = crate::containers::load_container_locks().await.unwrap_or_default();
+            let locks = crate::containers::load_container_locks().await?;
             let mut preview_items = Vec::new();
             if let Some(list) = containers.as_array() {
                 for c in list {
@@ -834,7 +889,7 @@ pub async fn prune_preview(kind: &str) -> Result<Value> {
                     }
                 }
             }
-            let project_list = crate::projects::list_projects(&containers).await.unwrap_or_default();
+            let project_list = crate::projects::list_projects(&containers).await?;
             for proj in project_list {
                 let members = crate::projects::members(&containers, &proj.name);
                 if members.is_empty() {
@@ -1109,5 +1164,23 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let after = count_orphans();
         assert_eq!(after, before, "orphan wslhost.exe count increased from {before} to {after}");
+    }
+
+    #[test]
+    fn containerd_prune_preview_skips_what_containers_use() {
+        let used = containerd_used(&json!([
+            { "Mounts": [{ "Type": "volume", "Name": "data" }, { "Type": "bind", "Source": "/x" }], "Config": { "Labels": { "nerdctl/networks": "[\"bridge\",\"app\"]" } } },
+            { "Mounts": null, "Config": { "Labels": null } }
+        ]));
+        assert_eq!(used, ["data", "bridge", "app"].map(String::from).into());
+    }
+
+    #[test]
+    fn containerd_ports_and_labels_are_read() {
+        let ports = parse_ports(&json!("127.0.0.1:8080->80/tcp, 0.0.0.0:5000-5001->6000-6001/udp"));
+        let ports: Vec<_> = ports.as_array().unwrap().iter().map(|p| (p["PublicPort"].clone(), p["PrivatePort"].clone(), p["Type"].clone())).collect();
+        assert_eq!(ports, [(json!(8080), json!(80), json!("tcp")), (json!(5000), json!(6000), json!("udp")), (json!(5001), json!(6001), json!("udp"))]);
+        assert_eq!(parse_ports(&json!("")), json!([]));
+        assert_eq!(parse_labels(&json!("com.docker.compose.project=web,empty=")), json!({ "com.docker.compose.project": "web", "empty": "" }));
     }
 }

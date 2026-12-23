@@ -1,7 +1,7 @@
 //! Kubernetes port forwards: kubectl port-forward inside the engine namespace, opened on Windows by naru-agent.
 use crate::runner::{args, detached, distributions, wsl, wsl_sh, Log, Opts};
 use crate::runtime::require_ready;
-use crate::state::{atomic_json, data, read_json, root, DISTRO};
+use crate::state::{atomic_json, data, read_json, read_json_dir, root, DISTRO};
 use anyhow::{bail, Result};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -23,20 +23,16 @@ pub async fn list_forwards() -> Result<Vec<Value>> {
     let dir = dir();
     tokio::fs::create_dir_all(&dir).await?;
     let active = distributions(true).await?.iter().any(|d| d == DISTRO);
-    let mut rows = vec![];
-    let mut entries = tokio::fs::read_dir(&dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if !entry.file_name().to_string_lossy().ends_with(".json") {
-            continue;
-        }
-        let mut row: Value = read_json(&entry.path(), None).await?;
+    let records = read_json_dir(&dir).await?;
+    // Each check is a wsl.exe call, so they run together.
+    let checked = records.into_iter().map(|(path, mut row)| async move {
         if row["state"] == "running" && !(active && alive(&row).await) {
             row["state"] = "stopped".into();
-            atomic_json(&entry.path(), &row).await?;
+            atomic_json(&path, &row).await?;
         }
-        rows.push(row);
-    }
-    Ok(rows)
+        anyhow::Ok(row)
+    });
+    futures_util::future::try_join_all(checked).await
 }
 
 pub async fn create_forward(p: &Value, log: &Log) -> Result<()> {

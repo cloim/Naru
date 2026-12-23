@@ -273,11 +273,14 @@ pub mod winacl {
         Ok(())
     }
 
-    /// Verifies that the server process hosting `pipe_handle` belongs to the current user,
+    /// Verifies that the server process hosting the open `pipe` belongs to the current user,
     /// Administrators, or SYSTEM.
-    pub fn verify_pipe_server_is_trusted(pipe_handle: HANDLE) -> Result<()> {
+    pub fn verify_pipe_server_is_trusted(pipe: &std::fs::File) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        let pipe_handle = pipe.as_raw_handle() as HANDLE;
         let current = current_user_sid()?;
         let mut pid = 0u32;
+        // SAFETY: `pipe` is borrowed, so its handle stays open for the call; `pid` is a valid out pointer.
         if unsafe { GetNamedPipeServerProcessId(pipe_handle, &mut pid) } == 0 || pid == 0 {
             bail!("GetNamedPipeServerProcessId failed: {}", unsafe { GetLastError() });
         }
@@ -404,7 +407,7 @@ pub mod winacl {
         let sid = current_user_sid()?;
         // Protected DACL (P): disables inheritance and grants Generic All only to the current user.
         let sd = SecurityDescriptor::from_sddl(&format!("D:P(A;;GA;;;{sid})"))?;
-        let mut sa = sd.security_attributes();
+        let sa = sd.security_attributes();
 
         let tmp = path.with_extension(format!("tmp.{}", hex::encode(rand::random::<[u8; 8]>())));
         let w_tmp = wide(&tmp);
@@ -413,7 +416,7 @@ pub mod winacl {
                 w_tmp.as_ptr(),
                 FILE_GENERIC_WRITE,
                 FILE_SHARE_NONE,
-                &mut sa,
+                &sa,
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
                 null_mut(),

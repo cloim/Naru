@@ -339,16 +339,20 @@ async fn network(Json(body): Json<Value>) -> ApiResult {
     }
     let mut seen = std::collections::HashSet::new();
     targets.retain(|(name, _)| seen.insert(*name));
-    let mut results = vec![];
-    for (name, url) in targets {
+    let checks = targets.into_iter().map(|(name, url)| {
+        let client = &client;
+        async move {
         let outcome = client.head(&url).send().await;
         let (ok, detail) = match outcome {
             Ok(r) if r.status().is_success() || r.status().is_redirection() => (true, Value::Null),
             Ok(r) => (false, format!("HTTP {}", r.status().as_u16()).into()),
             Err(e) => (false, crate::runtime::download_error(e).to_string().into()),
         };
-        results.push(json!({ "name": name, "url": url, "ok": ok, "detail": detail }));
-    }
+        json!({ "name": name, "url": url, "ok": ok, "detail": detail })
+        }
+    });
+    // Together, so a blocked network answers after one timeout instead of one per server.
+    let results = futures_util::future::join_all(checks).await;
     let ok = results.iter().all(|r| r["ok"] == true);
     Ok(Json(json!({ "ok": ok, "results": results })))
 }

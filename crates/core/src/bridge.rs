@@ -17,7 +17,7 @@ use hyper_util::rt::TokioIo;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 
@@ -41,14 +41,17 @@ fn json_error(status: StatusCode, message: String) -> Response<Body> {
 
 /// Idle engine connections shared by all pipe clients. Each one is a wsl.exe process, so reusing them keeps
 /// a request's latency low; Compose, for one, races its event subscription against a container's exit.
-static IDLE: LazyLock<std::sync::Mutex<Vec<SendRequest<Body>>>> = LazyLock::new(Default::default);
+type IdleConnection = (SendRequest<Body>, Instant);
+static IDLE: LazyLock<std::sync::Mutex<Vec<IdleConnection>>> = LazyLock::new(Default::default);
 const IDLE_MAX: usize = 4;
+/// Unused this long, a connection closes, so no wsl.exe stays behind once the Docker clients are done.
+const IDLE_TTL: Duration = Duration::from_secs(90);
 
 async fn upstream_sender() -> Result<SendRequest<Body>> {
     loop {
         let idle = IDLE.lock().unwrap().pop();
         match idle {
-            Some(mut sender) if !sender.is_closed() => {
+            Some((mut sender, since)) if !sender.is_closed() && since.elapsed() < IDLE_TTL => {
                 if sender.ready().await.is_ok() {
                     return Ok(sender);
                 }
@@ -68,12 +71,18 @@ async fn upstream_sender() -> Result<SendRequest<Body>> {
 /// Returns the connection to the pool once its response body has been fully read.
 fn release(mut sender: SendRequest<Body>) {
     tokio::spawn(async move {
-        if sender.ready().await.is_ok() {
-            let mut idle = IDLE.lock().unwrap();
-            if idle.len() < IDLE_MAX {
-                idle.push(sender);
-            }
+        if sender.ready().await.is_err() {
+            return;
         }
+        {
+            let mut idle = IDLE.lock().unwrap();
+            if idle.len() >= IDLE_MAX {
+                return;
+            }
+            idle.push((sender, Instant::now()));
+        }
+        tokio::time::sleep(IDLE_TTL).await;
+        IDLE.lock().unwrap().retain(|(sender, since)| !sender.is_closed() && since.elapsed() < IDLE_TTL);
     });
 }
 
@@ -194,6 +203,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if !engine_ready().await {
+        // Answering says what to do; a closed pipe only shows the Docker CLI's "EOF".
+        let stopped = hyper::service::service_fn(|_: Request<Incoming>| async {
+            let message = "Naru engine is not running. Start it in Naru. / Naru 엔진이 실행 중이 아닙니다. Naru에서 엔진을 시작해 주세요.";
+            Ok::<_, std::convert::Infallible>(json_error(StatusCode::SERVICE_UNAVAILABLE, message.into()))
+        });
+        let _ = hyper::server::conn::http1::Builder::new().keep_alive(false).serve_connection(TokioIo::new(stream), stopped).await;
         return;
     }
     let service = hyper::service::service_fn(proxy_request);
@@ -235,10 +250,16 @@ pub async fn serve_pipe(pipe: &'static str) -> Result<()> {
     // zero-length message, which only a message-mode pipe delivers.
     let mut server = create_pipe_instance(&sddl, pipe, true)?;
     loop {
-        server.connect().await?;
-        let client = server;
-        server = create_pipe_instance(&sddl, pipe, false)?;
-        tokio::spawn(serve_engine(client));
+        let connected = server.connect().await;
+        // The next instance exists before this one is given away or dropped, so the name stays ours.
+        let client = std::mem::replace(&mut server, create_pipe_instance(&sddl, pipe, false)?);
+        match connected {
+            Ok(()) => {
+                tokio::spawn(serve_engine(client));
+            }
+            // A client that left before the connection was accepted; the others keep coming.
+            Err(e) => eprintln!("Docker 파이프 연결 오류({pipe}): {e}"),
+        }
     }
 }
 
@@ -248,7 +269,6 @@ pub fn verify_naru_pipe_owner() -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -256,7 +276,7 @@ pub fn verify_naru_pipe_owner() -> Result<()> {
             .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
             .open(NARU_PIPE)
             .map_err(|e| anyhow::anyhow!("Naru Docker 파이프({NARU_PIPE})에 연결할 수 없습니다: {e}"))?;
-        crate::security::winacl::verify_pipe_server_is_trusted(file.as_raw_handle() as _)?;
+        crate::security::winacl::verify_pipe_server_is_trusted(&file)?;
     }
     Ok(())
 }
@@ -264,8 +284,16 @@ pub fn verify_naru_pipe_owner() -> Result<()> {
 pub fn start_docker_bridge() {
     #[cfg(windows)]
     tokio::spawn(async {
-        if let Err(e) = serve_pipe(NARU_PIPE).await {
-            eprintln!("Docker named pipe bridge ({NARU_PIPE}): {e}");
+        let mut last_error = String::new();
+        loop {
+            if let Err(e) = serve_pipe(NARU_PIPE).await {
+                let error = e.to_string();
+                if error != last_error {
+                    eprintln!("Docker named pipe bridge ({NARU_PIPE}): {error}");
+                    last_error = error;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
 }
@@ -305,7 +333,10 @@ pub fn start_kubernetes_bridge(port: u16) -> KubernetesBridge {
             }
         };
         let mut sockets = tokio::task::JoinSet::new();
-        while let Ok((socket, _)) = listener.accept().await {
+        loop {
+            let socket = crate::ports::accept(&listener).await;
+            // Finished connections stay in the set until they are taken out.
+            while sockets.try_join_next().is_some() {}
             sockets.spawn(async move {
                 let socket = match crate::ports::pipe_relay(socket, &port.to_string()).await {
                     None => return,
