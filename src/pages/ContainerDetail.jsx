@@ -2,7 +2,7 @@ import { t, useLocale, formatDate } from '../i18n.js';
 import React, { lazy, Suspense, useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { api } from '../api.js';
+import { api, saveBlob } from '../api.js';
 import {
   RotateCw,
   Pause,
@@ -32,7 +32,8 @@ import { cn, tw } from '../tw.js';
 import { isContainerLocked, getContainerLockTargets } from '../container-locks.js';
 import { getContainerMounts } from '../container-mounts.js';
 import { ContainerFileExplorer } from '../components/ContainerFileExplorer.jsx';
-import { EditContainerModal, formPayload, initialForm } from '../components/EditContainerModal.jsx';
+import { EditContainerModal, formPayload } from '../components/EditContainerModal.jsx';
+import { initialForm } from '../container-form.js';
 import { randomSecret, secretLike, shouldExplain, stopReason } from '../container-stop.js';
 import ResourceChart from '../components/ResourceChart.jsx';
 const TerminalPanel = lazy(() => import('../components/TerminalPanel.jsx'));
@@ -398,7 +399,8 @@ function ContainerDetail() {
     [editing, setEditing] = useState(false);
   const logEndRef = useRef(null),
     logPreRef = useRef(null);
-  const detail = useData('inspect:' + id, `/containers/${id}/inspect`);
+  // CLI나 재시작 정책으로 바뀐 상태도 따라가도록 주기적으로 다시 읽는다.
+  const detail = useData('inspect:' + id, `/containers/${id}/inspect`, { refetchInterval: 5000 });
   const inspect = Array.isArray(detail.data) ? detail.data[0] : detail.data;
   usePageTitle(inspect?.Name?.replace(/^\//, '') || id.slice(0, 12));
 
@@ -493,18 +495,12 @@ function ContainerDetail() {
           icon={Download}
           disabled={detail.isLoading || !!detail.error || !inspect}
           onClick={() => {
-            const url = URL.createObjectURL(
-              new Blob([JSON.stringify(detail.data, null, 2)], {
-                type: 'application/json;charset=utf-8',
-              }),
+            const name = (inspect.Name?.replace(/^\//, '') || id).replace(/[^a-zA-Z0-9_.-]/g, '_');
+            const text = JSON.stringify(detail.data, null, 2);
+            saveBlob(
+              new Blob([text], { type: 'application/json;charset=utf-8' }),
+              `${name}-inspect.json`,
             );
-            const link = document.createElement('a');
-            link.href = url;
-            link.download = `${(inspect.Name?.replace(/^\//, '') || id).replace(/[^a-zA-Z0-9_.-]/g, '_')}-inspect.json`;
-            document.body.append(link);
-            link.click();
-            link.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
           }}
         />
         <PageAction
@@ -531,7 +527,7 @@ function ContainerDetail() {
           onClose={() => setEditing(false)}
           onSubmit={async (payload) => {
             const result = await job('updateContainer', { id, ...payload });
-            if (result) navigate('/containers');
+            if (result) navigate('/');
             return result;
           }}
         />

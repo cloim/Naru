@@ -15,6 +15,7 @@ import { Modal } from './Modal/Modal.jsx';
 import { Button, CopyButton } from '../ui.jsx';
 import { tw, cn } from '../tw.js';
 import { randomSecret, secretLike } from '../container-stop.js';
+import { generateDockerRunCommand, parseDockerRunCommand, splitCommand } from '../docker-run.js';
 
 export const CONTAINER_TEMPLATES = [
   {
@@ -114,7 +115,7 @@ export function parseMountsInput(text) {
       return {
         source: source.trim(),
         target: target.trim(),
-        readOnly: mode?.trim().toLowerCase() === 'ro',
+        readOnly: !!mode?.trim().toLowerCase().split(',').includes('ro'),
       };
     });
 }
@@ -127,7 +128,7 @@ export function parseCommandInput(text) {
     if (!Array.isArray(parsed)) throw new Error(t('실행 인수 JSON 배열 형식이 아닙니다.'));
     return parsed;
   }
-  return trimmed.split(/\s+/).filter(Boolean);
+  return splitCommand(trimmed);
 }
 
 export function parsePortsInput(text) {
@@ -161,108 +162,6 @@ export function parsePortsInput(text) {
       }
       return { host, container, protocol, ...(hostIp ? { hostIp } : {}) };
     });
-}
-
-export function parseDockerRunCommand(str) {
-  const trimmed = (str || '').trim();
-  if (!trimmed) return null;
-  const tokens = [];
-  const regex = /[^\s"']+|"([^"]*)"|'([^']*)'/g;
-  let match;
-  while ((match = regex.exec(trimmed)) !== null) {
-    tokens.push(match[1] || match[2] || match[0]);
-  }
-  if (!tokens.length) return null;
-  let i = 0;
-  if (tokens[i] === 'docker') i++;
-  if (tokens[i] === 'container') i++;
-  if (tokens[i] === 'run') i++;
-
-  let name = '';
-  const portList = [];
-  const envList = [];
-  const mountList = [];
-  let image = '';
-  const cmdTokens = [];
-
-  while (i < tokens.length) {
-    const t = tokens[i];
-    if (t === '--name' && i + 1 < tokens.length) {
-      name = tokens[++i];
-    } else if (t.startsWith('--name=')) {
-      name = t.slice(7);
-    } else if ((t === '-p' || t === '--publish') && i + 1 < tokens.length) {
-      portList.push(tokens[++i]);
-    } else if (t.startsWith('-p=')) {
-      portList.push(t.slice(3));
-    } else if (t.startsWith('--publish=')) {
-      portList.push(t.slice(10));
-    } else if ((t === '-e' || t === '--env') && i + 1 < tokens.length) {
-      envList.push(tokens[++i]);
-    } else if (t.startsWith('-e=')) {
-      envList.push(t.slice(3));
-    } else if (t.startsWith('--env=')) {
-      envList.push(t.slice(6));
-    } else if ((t === '-v' || t === '--volume') && i + 1 < tokens.length) {
-      mountList.push(tokens[++i]);
-    } else if (t.startsWith('-v=')) {
-      mountList.push(t.slice(3));
-    } else if (t.startsWith('--volume=')) {
-      mountList.push(t.slice(9));
-    } else if (t.startsWith('-')) {
-      if (
-        ['--restart', '-w', '--workdir', '-u', '--user', '--network', '--entrypoint'].includes(t)
-      ) {
-        i++;
-      }
-    } else {
-      image = t;
-      i++;
-      while (i < tokens.length) {
-        cmdTokens.push(tokens[i++]);
-      }
-      break;
-    }
-    i++;
-  }
-
-  return {
-    image,
-    name,
-    ports: portList.join(', '),
-    env: envList.join('\n'),
-    mounts: mountList.join('\n'),
-    command: cmdTokens.join(' '),
-  };
-}
-
-export function generateDockerRunCommand({ image, name, ports, env, mounts, command }) {
-  const parts = ['docker run -d'];
-  if (name?.trim()) parts.push(`--name ${name.trim()}`);
-  if (ports?.trim()) {
-    ports
-      .split(',')
-      .map((p) => p.trim())
-      .filter(Boolean)
-      .forEach((p) => parts.push(`-p ${p}`));
-  }
-  if (env?.trim()) {
-    env
-      .split('\n')
-      .map((e) => e.trim())
-      .filter(Boolean)
-      .forEach((e) => parts.push(`-e "${e}"`));
-  }
-  if (mounts?.trim()) {
-    mounts
-      .split('\n')
-      .map((m) => m.trim())
-      .filter(Boolean)
-      .forEach((m) => parts.push(`-v "${m}"`));
-  }
-  parts.push(image?.trim() || '<image>');
-  if (command?.trim()) parts.push(command.trim());
-  return parts.join(' ');
 }
 
 // 입력한 값이 있는지: 같은 이름의 줄에 값이 비어 있지 않으면 있다.
@@ -388,6 +287,7 @@ export function CreateContainerModal({ isOpen, onClose, onSubmit, busy, initialV
   const [mounts, setMounts] = useState('');
   const [command, setCommand] = useState('');
   const [error, setError] = useState('');
+  const [ignored, setIgnored] = useState([]);
 
   const [showCliInput, setShowCliInput] = useState(false);
   const [cliInput, setCliInput] = useState('');
@@ -397,6 +297,7 @@ export function CreateContainerModal({ isOpen, onClose, onSubmit, busy, initialV
   const [savingPreset, setSavingPreset] = useState(false);
 
   useEffect(() => {
+    setIgnored([]);
     if (initialValues) {
       setImage(initialValues.image || '');
       setName(initialValues.name || '');
@@ -441,6 +342,7 @@ export function CreateContainerModal({ isOpen, onClose, onSubmit, busy, initialV
     if (parsed.env) setEnv(parsed.env);
     if (parsed.mounts) setMounts(parsed.mounts);
     if (parsed.command) setCommand(parsed.command);
+    setIgnored(parsed.ignored);
     setShowCliInput(false);
     setCliInput('');
     setError('');
@@ -546,18 +448,30 @@ export function CreateContainerModal({ isOpen, onClose, onSubmit, busy, initialV
               <span className="text-[11px] text-[#536454]">
                 {t('터미널의 docker run 명령어를 붙여넣으면 양식에 맞추어 자동 파싱합니다.')}
               </span>
-              <div className="flex gap-2">
-                <input
+              <div className="flex items-start gap-2">
+                <textarea
+                  rows={3}
+                  spellCheck={false}
+                  aria-label={t('Docker Run CLI 붙여넣기')}
                   value={cliInput}
                   onChange={(e) => setCliInput(e.target.value)}
                   placeholder="docker run -d --name my-app -p 8080:80 nginx:alpine"
-                  className="h-8.5 flex-1 rounded-[6px] border border-[#dce2d9] bg-white px-2.5 font-mono text-[12px] text-ink outline-0"
+                  className="min-w-0 flex-1 resize-y rounded-[6px] border border-[#dce2d9] bg-white px-2.5 py-2 font-mono text-[12px] text-ink outline-0"
                 />
                 <Button primary compact type="button" onClick={applyCliCommand}>
                   {t('명령어 적용')}
                 </Button>
               </div>
             </div>
+          )}
+
+          {ignored.length > 0 && (
+            <p
+              role="status"
+              className="m-0 rounded-[8px] border border-[#ecd3a6] bg-[#fff9ef] p-3 text-[12px] leading-5 wrap-anywhere text-[#5e4516]"
+            >
+              {t('이 양식에 없어 적용하지 않은 옵션: {0}', [ignored.join(', ')])}
+            </p>
           )}
 
           <div className="flex flex-wrap items-center gap-1.5">

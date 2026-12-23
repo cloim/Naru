@@ -53,6 +53,7 @@ import { api } from '../api.js';
 import { publicPortMappings } from '../container-ports.js';
 import { Modal } from '../components/Modal/Modal.jsx';
 import { CreateContainerModal } from '../components/CreateContainerModal.jsx';
+import { cloneForm } from '../container-form.js';
 import { PruneConfirmModal } from '../components/PruneConfirmModal.jsx';
 import {
   isContainerLocked,
@@ -398,7 +399,14 @@ function ProjectManage({ group, onClose, containers = [] }) {
     setDraft(null);
     onClose();
   };
-  const run = (action) => job('project', { name, action }).then(close);
+  // 접수하지 못하면 창과 편집 중인 내용을 그대로 둔다.
+  const submit = async (type, payload) => {
+    if (await job(type, payload)) close();
+  };
+  const run = (action) => submit('project', { name, action });
+  // 확인 창을 띄우려면 이 창을 닫아야 하므로, 편집 중에는 내용을 잃지 않게 막는다.
+  const draftNotice =
+    draft === null ? undefined : t('편집 중인 내용을 저장하거나 창을 닫은 뒤 실행해 주세요.');
   const ready = !!detail.data?.filesFound;
   const members = useMemo(
     () => (containers || []).filter((c) => c.Labels?.[PROJECT_LABEL] === name),
@@ -409,12 +417,15 @@ function ProjectManage({ group, onClose, containers = [] }) {
       isOpen={!!name}
       title={t('{0} 프로젝트 관리', [name || ''])}
       onClose={close}
+      closeOnOverlayClick={draft === null}
+      closeOnEscape={draft === null}
       size="xl"
       footer={
         <div className="flex w-full flex-wrap items-center gap-2.25">
           <Button
             icon={Trash2}
-            disabled={busy}
+            disabled={busy || draft !== null}
+            title={draftNotice}
             className="border-danger/30 text-danger hover:border-danger hover:bg-[#faeeeb]"
             onClick={() => {
               close();
@@ -431,7 +442,8 @@ function ProjectManage({ group, onClose, containers = [] }) {
           <div className="ml-auto flex flex-wrap justify-end gap-2.25">
             <Button
               icon={Trash2}
-              disabled={busy || !ready || !group?.total}
+              disabled={busy || !ready || !group?.total || draft !== null}
+              title={draftNotice}
               onClick={() => {
                 close();
                 confirm(
@@ -453,7 +465,7 @@ function ProjectManage({ group, onClose, containers = [] }) {
               <Button
                 icon={Save}
                 disabled={busy || draft === null}
-                onClick={() => job('compose', { name, yaml, action: 'save' }).then(close)}
+                onClick={() => submit('compose', { name, yaml, action: 'save' })}
               >
                 {' '}
                 {t('저장')}{' '}
@@ -465,7 +477,7 @@ function ProjectManage({ group, onClose, containers = [] }) {
               disabled={busy || !ready}
               onClick={() =>
                 managed && draft !== null
-                  ? job('compose', { name, yaml, action: 'up' }).then(close)
+                  ? submit('compose', { name, yaml, action: 'up' })
                   : run('up')
               }
             >
@@ -780,6 +792,7 @@ function Containers() {
         });
         qc.invalidateQueries({ queryKey: ['container-locks'] });
       } catch (e) {
+        saveLocksLocal(locks);
         notify?.(e);
       }
     },
@@ -1203,32 +1216,7 @@ function Containers() {
     try {
       const inspect = await api('/containers/' + r.Id + '/inspect');
       const data = Array.isArray(inspect) ? inspect[0] : inspect;
-      const cfg = data.Config || {};
-      const hostConfig = data.HostConfig || {};
-      const portBindings = hostConfig.PortBindings || {};
-      const portsStr = Object.entries(portBindings)
-        .map(([cPort, bindings]) => {
-          const p = bindings?.[0]?.HostPort;
-          const target = cPort.split('/')[0];
-          const nextPort = Number(p) ? Number(p) + 1 : p;
-          return p ? `${nextPort}:${target}` : '';
-        })
-        .filter(Boolean)
-        .join(', ');
-      const mountsStr = (data.Mounts || [])
-        .map((m) => `${m.Source || m.Name}:${m.Destination}${m.RW === false ? ':ro' : ''}`)
-        .join('\n');
-      const envStr = (cfg.Env || []).filter((e) => !e.startsWith('PATH=')).join('\n');
-      const cmdStr = Array.isArray(cfg.Cmd) ? cfg.Cmd.join(' ') : cfg.Cmd || '';
-
-      setCloneTarget({
-        image: cfg.Image || r.Image,
-        name: `${containerName(r)}-clone`,
-        ports: portsStr,
-        env: envStr,
-        mounts: mountsStr,
-        command: cmdStr,
-      });
+      setCloneTarget(cloneForm(data));
       setCreateModal(true);
     } catch (e) {
       notify(e);
@@ -1424,8 +1412,8 @@ function Containers() {
                 disabled={busy || selectionBusy}
                 onClick={async () => {
                   const ids = Array.from(selectedIds);
-                  if (ids.length) await job('containerAction', { ids, action: 'start' });
-                  setSelectedIds(new Set());
+                  if (await job('containerAction', { ids, action: 'start' }))
+                    setSelectedIds(new Set());
                 }}
               >
                 {t('일괄 시작')}
@@ -1436,8 +1424,8 @@ function Containers() {
                 disabled={busy || selectionBusy}
                 onClick={async () => {
                   const ids = Array.from(selectedIds);
-                  if (ids.length) await job('containerAction', { ids, action: 'stop' });
-                  setSelectedIds(new Set());
+                  if (await job('containerAction', { ids, action: 'stop' }))
+                    setSelectedIds(new Set());
                 }}
               >
                 {t('일괄 중지')}
@@ -1455,8 +1443,8 @@ function Containers() {
                     ]),
                     async () => {
                       const ids = Array.from(selectedIds);
-                      if (ids.length) await job('containerAction', { ids, action: 'remove' });
-                      setSelectedIds(new Set());
+                      if (await job('containerAction', { ids, action: 'remove' }))
+                        setSelectedIds(new Set());
                     },
                   );
                 }}
@@ -1535,9 +1523,10 @@ function Containers() {
         }}
         busy={busy}
         onSubmit={async (payload) => {
-          await job('createContainer', payload);
-          setCreateModal(false);
-          setCloneTarget(null);
+          if (await job('createContainer', payload)) {
+            setCreateModal(false);
+            setCloneTarget(null);
+          }
         }}
       />
       <PruneConfirmModal

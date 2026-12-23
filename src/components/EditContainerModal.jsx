@@ -4,47 +4,8 @@ import { Modal } from './Modal/Modal.jsx';
 import SelectControl from './SelectControl/SelectControl.tsx';
 import { Button } from '../ui.jsx';
 import { tw } from '../tw.js';
+import { initialForm } from '../container-form.js';
 import { parseCommandInput, parseMountsInput, parsePortsInput } from './CreateContainerModal.jsx';
-
-export function initialForm(inspect) {
-  const config = inspect?.Config || {};
-  const host = inspect?.HostConfig || {};
-  const ports = [
-    ...new Set(
-      Object.entries(inspect?.NetworkSettings?.Ports || {}).flatMap(([target, bindings]) =>
-        (bindings || []).map((binding) => {
-          const [containerPort, protocol = 'tcp'] = target.split('/');
-          const hostIp = ['::', '0.0.0.0'].includes(binding.HostIp)
-            ? '0.0.0.0'
-            : ['::1', '127.0.0.1', ''].includes(binding.HostIp)
-              ? '127.0.0.1'
-              : binding.HostIp;
-          return `${hostIp}:${binding.HostPort}:${containerPort}${protocol === 'tcp' ? '' : `/${protocol}`}`;
-        }),
-      ),
-    ),
-  ].join(', ');
-  const mounts = (inspect?.Mounts || [])
-    .map((mount) => {
-      const source = mount.Type === 'volume' ? mount.Name : mount.Source;
-      return `${source}:${mount.Destination}${mount.RW ? '' : ':ro'}`;
-    })
-    .join('\n');
-  const nanoCpus =
-    host.NanoCpus ||
-    (host.CpuQuota > 0 ? (host.CpuQuota / (host.CpuPeriod || 100000)) * 1_000_000_000 : 0);
-  return {
-    image: config.Image || '',
-    name: inspect?.Name?.replace(/^\//, '') || '',
-    ports,
-    env: (config.Env || []).join('\n'),
-    mounts,
-    command: config.Cmd?.length ? JSON.stringify(config.Cmd) : '',
-    restart: host.RestartPolicy?.Name || 'no',
-    cpus: nanoCpus > 0 ? String(nanoCpus / 1_000_000_000) : '',
-    memoryMiB: host.Memory > 0 ? String(Math.round(host.Memory / 1048576)) : '',
-  };
-}
 
 // 폼 값을 updateContainer 작업 입력으로 바꾼다. 값이 잘못되면 그 이유로 예외를 던진다.
 export function formPayload(form) {
@@ -79,12 +40,13 @@ export function EditContainerModal({ inspect, isOpen, busy, onClose, onSubmit })
   const [error, setError] = useState('');
   const composeProject = inspect?.Config?.Labels?.['com.docker.compose.project'];
 
+  // 열 때만 채운다. 열린 동안 상태가 갱신되어도 입력 중인 값을 지우지 않는다.
   useEffect(() => {
     if (isOpen) {
       setForm(initialForm(inspect));
       setError('');
     }
-  }, [inspect, isOpen]);
+  }, [isOpen]);
 
   const set = (key) => (event) => setForm((current) => ({ ...current, [key]: event.target.value }));
   const submit = async (event) => {
