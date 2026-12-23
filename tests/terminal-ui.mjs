@@ -45,6 +45,7 @@ const browser = await chromium.launch({ headless: true, channel: 'chrome' });
 let page;
 try {
   page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
+  await page.addInitScript(() => localStorage.setItem('naru.language', 'ko'));
   page.on('pageerror', (error) => {
     throw error;
   });
@@ -54,9 +55,12 @@ try {
       return route.fulfill({ contentType: 'text/html', body: html });
     let value;
     if (url.pathname === '/api/session') value = { token: 'test' };
+    else if (url.pathname === '/api/engines') value = { selected: 'local', profiles: [] };
+    else if (url.pathname === '/api/containers/locks') value = [];
     else if (url.pathname.endsWith('/inspect'))
       value = { Name: '/proof', State: { Running: true } };
     else if (url.pathname.endsWith('/logs')) value = { text: 'logs' };
+    else if (url.pathname.endsWith('/stats')) value = {};
     else if (url.pathname.endsWith('/terminal')) {
       assert.equal(route.request().method(), 'POST');
       assert.equal(route.request().headers()['x-naru-token'], 'test');
@@ -66,6 +70,7 @@ try {
     return route.fulfill({ contentType: 'application/json', body: JSON.stringify(value) });
   });
   await page.goto('http://127.0.0.1:49170/terminal-ui-proof');
+  await page.getByRole('button', { name: '로그와 리소스', exact: true }).click();
   await page.getByLabel('컨테이너 로그').waitFor();
   assert.equal(requests.length, 0);
   await page.getByRole('button', { name: '터미널', exact: true }).click();
@@ -118,7 +123,7 @@ try {
   await page.getByRole('status').filter({ hasText: '연결됨' }).waitFor();
   checks.push('Shell replacement cleanup, server error, closed state and reconnect');
 
-  await page.getByRole('button', { name: '로그', exact: true }).click();
+  await page.getByRole('button', { name: '로그와 리소스', exact: true }).click();
   await page.waitForFunction(() => window.sockets.every((socket) => socket.closed));
   assert.equal(await page.locator('.xterm').count(), 0);
   checks.push('Tab departure closes every WebSocket and disposes terminal DOM');

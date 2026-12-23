@@ -20,6 +20,9 @@ await page.route('**/api/**', async (route) => {
   if (route.request().method() !== 'GET') writes++;
   const responses = {
     '/api/session': { token: 'test-token' },
+    '/api/engines': { selected: 'local', profiles: [] },
+    '/api/onboarding/state': { onboarded: true },
+    '/api/containers/locks': [],
     '/api/status': {
       ready: true,
       running: true,
@@ -55,6 +58,12 @@ await page.route('**/api/**', async (route) => {
     '/api/extensions': [],
     '/api/kubernetes/state': { running: true },
     '/api/kubernetes': { items: [] },
+    '/api/diagnostics/resources': {
+      timestamp: 1,
+      containers: [],
+      server: { cpu: 1, memory: 1 },
+      host: { cpu: 1, memory: 1 },
+    },
     '/api/diagnostics': {
       distributions: ['Naru'],
       memory: { rss: 1024000 },
@@ -89,7 +98,6 @@ try {
     ['/volumes', 'Volumes', '볼륨'],
     ['/networks', 'Networks', '네트워크'],
     ['/kubernetes', 'Kubernetes', 'Kubernetes'],
-    ['/ports', 'Port forwarding', '포트 전달'],
     ['/snapshots', 'Snapshots', '스냅샷'],
     ['/extensions', 'Extensions', '확장'],
     ['/diagnostics', 'Diagnostics', '진단'],
@@ -136,7 +144,7 @@ try {
   assert.equal(writes, 0, 'Language selection should never change server settings');
   assert.deepEqual(errors, []);
   console.log(
-    'Passed: default English, settings switch, persistence, both languages across 10 routes, dialog, filter, mobile, no API writes or runtime errors.',
+    'Passed: default English, settings switch, persistence, both languages across 9 routes, dialog, filter, mobile, no API writes or runtime errors.',
   );
 } finally {
   await browser.close();

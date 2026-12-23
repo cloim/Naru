@@ -28,6 +28,8 @@ try {
       engine: 'docker',
       pollSeconds: 60,
     },
+    '/api/engines': { selected: 'local', profiles: [] },
+    '/api/onboarding/state': { onboarded: true },
     '/api/jobs': [],
     '/api/containers': [],
     '/api/networks': [network],

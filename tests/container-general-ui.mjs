@@ -83,6 +83,7 @@ const server = http.createServer((req, res) => {
   res.setHeader('Content-Type', 'application/json');
   if (req.url === '/api/engines')
     return res.end(JSON.stringify({ selected: 'local', profiles: [] }));
+  if (req.url === '/api/containers/locks') return res.end('[]');
   if (req.url.endsWith('/inspect')) {
     res.statusCode = fail ? 503 : 200;
     return res.end(JSON.stringify(fail ? { error: 'inspect unavailable' } : response));
@@ -99,6 +100,7 @@ const browser = await chromium.launch({ channel: 'chrome', headless: true });
 const errors = [];
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await page.addInitScript(() => localStorage.setItem('naru.language', 'ko'));
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto(url);
   await page.getByLabel('컨테이너 일반 정보').waitFor();
@@ -163,7 +165,7 @@ try {
     );
     await page.screenshot({ path: `evidence/container-general-${width}.png` });
   }
-  await page.getByRole('button', { name: '로그', exact: true }).click();
+  await page.getByRole('button', { name: '로그와 리소스', exact: true }).click();
   await page.getByLabel('컨테이너 로그').waitFor();
   assert.ok(logsRequests > 0);
   response = [fixture];
