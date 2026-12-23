@@ -32,7 +32,17 @@ import {
 import Engines from './pages/Engines.jsx';
 import { EngineSelector } from './components/EngineSelector.jsx';
 import { t, useLocale } from './i18n.js';
-import { Actions, TopBar, Button, PageAction, Skeleton, Empty, useData, jobNames } from './ui.jsx';
+import {
+  Actions,
+  TopBar,
+  Button,
+  PageAction,
+  Skeleton,
+  Empty,
+  ErrorState,
+  useData,
+  jobNames,
+} from './ui.jsx';
 import { FormDialog, JobDialog } from './dialogs.jsx';
 import { openExternal } from './api.js';
 
@@ -456,6 +466,7 @@ function Shell() {
               </div>
             )}
             <main className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
+              <ScreenBoundary key={location.pathname}>
               <Suspense fallback={<Skeleton />}>
                 <Routes>
                   <Route path="/" element={<Containers />} />
@@ -490,6 +501,7 @@ function Shell() {
                   />
                 </Routes>
               </Suspense>
+              </ScreenBoundary>
             </main>
           </div>
         </div>
@@ -520,6 +532,24 @@ function Shell() {
       </TopBar.Provider>
     </Actions.Provider>
   );
+}
+
+// 한 화면의 오류가 메뉴까지 지우지 않게 한다. 업데이트로 화면 파일이 바뀐 경우도 새로고침하면 풀린다.
+class ScreenBoundary extends React.Component {
+  state = { error: null };
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <ErrorState
+        title={t('화면을 표시하지 못했습니다')}
+        error={this.state.error}
+        retry={() => window.location.reload()}
+      />
+    );
+  }
 }
 
 function LocalScope() {
@@ -576,7 +606,6 @@ document.addEventListener('click', (event) => {
   const target = anchor.getAttribute('target');
   const href = anchor.getAttribute('href');
   if (target === '_blank' && href && /^https?:\/\//i.test(href)) {
-    if (href.includes('/api/volumes/') && href.includes('/export')) return;
     event.preventDefault();
     openExternal(anchor.href || href);
   }

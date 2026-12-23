@@ -100,7 +100,7 @@ function Snapshots() {
       {data.isLoading ? (
         <Skeleton />
       ) : data.error ? (
-        <ErrorState error={data.error} />
+        <ErrorState error={data.error} retry={() => data.refetch()} />
       ) : snapshots.length ? (
         <>
           <StatCards

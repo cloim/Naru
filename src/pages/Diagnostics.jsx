@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { t, useLocale } from '../i18n.js';
 import { FileDown } from 'lucide-react';
-import { api } from '../api.js';
+import { api, saveBlob } from '../api.js';
 import {
   useActions,
   useData,
@@ -32,14 +32,7 @@ function Diagnostics() {
     setSaving(true);
     try {
       const { name, text } = await api('/diagnostics/report');
-      const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = name;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), name);
     } catch (e) {
       notify?.(e);
     } finally {

@@ -469,14 +469,19 @@ function PullImageModal({ isOpen, onClose, onSubmit, busy }) {
   }, [isOpen]);
 
   const trimmed = value.trim();
-  const colonIdx = trimmed.indexOf(':');
+  // 태그는 마지막 / 뒤의 콜론부터다. 그 앞의 콜론은 레지스트리 포트다.
+  const colonIdx = trimmed.indexOf(':', trimmed.lastIndexOf('/') + 1);
   const tagMode = colonIdx > 0;
+  // 사설 레지스트리의 이미지 이름은 Docker Hub에 보내지 않는다.
+  const [registry, ...path] = trimmed.split('/');
+  const otherRegistry =
+    path.length > 0 && /[.:]|^localhost$/.test(registry) && registry !== 'docker.io';
   const repoPart = tagMode ? trimmed.slice(0, colonIdx) : trimmed;
   const tagQuery = tagMode ? trimmed.slice(colonIdx + 1) : '';
 
   useEffect(() => {
     if (!isOpen) return;
-    if (!tagMode && repoPart.length < 2) {
+    if (otherRegistry || (!tagMode && repoPart.length < 2)) {
       setResults([]);
       setTags([]);
       setLoading(false);
@@ -514,13 +519,12 @@ function PullImageModal({ isOpen, onClose, onSubmit, busy }) {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isOpen, tagMode, repoPart, tagQuery]);
+  }, [isOpen, tagMode, otherRegistry, repoPart, tagQuery]);
 
-  const submit = (e) => {
+  const submit = async (e) => {
     e?.preventDefault();
     if (!trimmed || busy) return;
-    onSubmit(trimmed);
-    onClose();
+    if (await onSubmit(trimmed)) onClose();
   };
 
   return (
@@ -849,7 +853,11 @@ function Images() {
         isOpen={pullModalOpen}
         onClose={() => setPullModalOpen(false)}
         busy={busy}
-        onSubmit={(image) => job('pullImage', { image }).then(track(image))}
+        onSubmit={async (image) => {
+          const result = await job('pullImage', { image });
+          track(image)(result);
+          return result;
+        }}
       />
       <PruneConfirmModal
         isOpen={pruneModalOpen}

@@ -76,7 +76,7 @@ export default function Extensions() {
         {session.isLoading ? (
           <Skeleton />
         ) : session.error ? (
-          <ErrorState error={session.error} />
+          <ErrorState error={session.error} retry={() => session.refetch()} />
         ) : (
           <iframe
             ref={frame}
@@ -125,7 +125,7 @@ export default function Extensions() {
       {data.isLoading ? (
         <Skeleton />
       ) : data.error ? (
-        <ErrorState error={data.error} />
+        <ErrorState error={data.error} retry={() => data.refetch()} />
       ) : data.data?.length ? (
         <div className={tw.cardList}>
           {data.data.map((ext) => (

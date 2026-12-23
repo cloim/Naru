@@ -79,7 +79,7 @@ function Settings() {
   useEffect(() => {
     if (data.data && !value) setValue(data.data);
   }, [data.data, value]);
-  if (data.error) return <ErrorState error={data.error} />;
+  if (data.error) return <ErrorState error={data.error} retry={() => data.refetch()} />;
   if (!value) return <Skeleton />;
   const locked = !!status?.running;
   const managedLocked = locked || saving;
@@ -496,8 +496,7 @@ function WslResources() {
           await api('/wsl/shutdown', { method: 'POST' });
           setSavedNeedRestart(false);
           notify(t('WSL을 종료했습니다. 엔진을 다시 시작해 주세요.'));
-        } catch (e) {
-          notify(e);
+          return true;
         } finally {
           setRestarting(false);
         }
@@ -698,7 +697,7 @@ function RemoteAccess() {
   useEffect(() => {
     if (data.data && !value) setValue({ host: data.data.host, users: data.data.users.join('\n') });
   }, [data.data, value]);
-  if (data.error) return <ErrorState error={data.error} />;
+  if (data.error) return <ErrorState error={data.error} retry={() => data.refetch()} />;
   if (!value) return <Skeleton />;
   const save = async (body) => {
     setSaving(true);

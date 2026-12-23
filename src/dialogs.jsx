@@ -50,20 +50,27 @@ export function FormDialog({ value, close, busy }) {
   const [values, setValues] = useState(
       Object.fromEntries(value.fields.map((f) => [f.key, f.value || ''])),
     ),
-    [error, setError] = useState('');
+    [error, setError] = useState(''),
+    [pending, setPending] = useState(false);
+  busy = busy || pending;
+  // 작업(job)은 접수되면 스스로 창을 닫는다. 그 밖의 동작은 true를 돌려주면 닫고, 예외를 던지면 이유를 보여 준다.
   const submit = async (e) => {
     e.preventDefault();
+    if (busy) return;
     setError('');
+    setPending(true);
     try {
-      await value.onSubmit(values);
+      if ((await value.onSubmit(values)) === true) close();
     } catch (e) {
       setError(e.message);
+    } finally {
+      setPending(false);
     }
   };
   return (
     <Modal
       isOpen
-      onClose={close}
+      onClose={() => !busy && close()}
       closeOnEscape={!busy}
       closeOnOverlayClick={!busy}
       title={value.title}
@@ -125,10 +132,11 @@ export function JobDialog({ id, close }) {
     refetchInterval: (q) =>
       ['queued', 'running'].includes(q.state.data?.job?.state || 'queued') ? 1000 : false,
   });
-  const bottom = useRef();
-  // 최신 Chrome의 scrollIntoView는 Promise를 돌려주므로 effect 정리 함수로 넘기지 않는다.
+  const logRef = useRef(null),
+    follow = useRef(true);
+  // 새 로그를 따라가되, 사용자가 위로 올려 읽는 동안에는 그 자리를 지킨다.
   useEffect(() => {
-    bottom.current?.scrollIntoView({ block: 'nearest' });
+    if (follow.current && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [data.data?.log]);
   return (
     <Modal
@@ -155,12 +163,27 @@ export function JobDialog({ id, close }) {
       }
     >
       {data.error ? (
-        <ErrorState error={data.error} />
+        <ErrorState error={data.error} retry={() => data.refetch()} />
       ) : (
-        <pre className={cn(tw.terminal, 'h-[410px] max-h-none min-h-[220px] max-tablet:h-[50vh]')}>
-          {data.data?.log || t('작업을 접수했습니다. 준비 중…')}
-          <span ref={bottom} />
-        </pre>
+        <>
+          {data.data?.logTruncated && (
+            <p className="mb-2 text-[12px] text-muted">
+              {t('로그가 길어 마지막 부분만 표시합니다. 전체 로그는 데이터 폴더의 jobs 폴더에 있습니다.')}
+            </p>
+          )}
+          <pre
+            ref={logRef}
+            tabIndex={0}
+            aria-label={t('작업 로그')}
+            onScroll={(event) => {
+              const el = event.currentTarget;
+              follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+            }}
+            className={cn(tw.terminal, 'h-[410px] max-h-none min-h-[220px] max-tablet:h-[50vh]')}
+          >
+            {data.data?.log || t('작업을 접수했습니다. 준비 중…')}
+          </pre>
+        </>
       )}
     </Modal>
   );

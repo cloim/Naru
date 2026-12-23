@@ -93,9 +93,19 @@ function Choice({ selected, onSelect, title, children }) {
 
 async function runJob(type, payload, onLog) {
   const job = await api('/jobs', { method: 'POST', body: { type, payload } });
+  let missed = 0;
   for (;;) {
     await new Promise((r) => setTimeout(r, 1000));
-    const { job: current, log } = await api(`/jobs/${job.id}`);
+    let status;
+    try {
+      status = await api(`/jobs/${job.id}`);
+      missed = 0;
+    } catch (e) {
+      // 작업은 별도 프로세스에서 계속되므로 잠깐 끊긴 조회로 설치를 실패로 보이지 않는다.
+      if (++missed >= 10) throw e;
+      continue;
+    }
+    const { job: current, log } = status;
     onLog(log);
     if (current.state === 'succeeded') return;
     if (current.state === 'failed') throw new Error(current.error || t('작업이 실패했습니다'));

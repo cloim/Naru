@@ -290,22 +290,28 @@ export function RowMenu({ label, items }) {
 
 export function CopyButton({ text, label, className }) {
   useLocale();
-  const [copied, setCopied] = useState(false);
+  const [result, setResult] = useState(null);
+  const copied = result === 'copied';
   const copy = useCallback(
-    (e) => {
+    async (e) => {
       e.stopPropagation();
       e.nativeEvent?.stopImmediatePropagation?.();
       window.__naru_no_row_click = Date.now();
       if (!text) return;
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(String(text));
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
+      try {
+        await navigator.clipboard.writeText(String(text));
+        setResult('copied');
+      } catch {
+        setResult('failed');
       }
+      setTimeout(() => setResult(null), 1500);
     },
     [text],
   );
-  const title = label || (copied ? t('복사 완료') : t('클립보드에 복사'));
+  const title =
+    result === 'failed'
+      ? t('복사하지 못했습니다')
+      : label || (copied ? t('복사 완료') : t('클립보드에 복사'));
   return (
     <Tooltip content={title}>
       <button
@@ -314,12 +320,19 @@ export function CopyButton({ text, label, className }) {
         className={cn(
           'inline-flex h-6 w-6 flex-none items-center justify-center rounded-[4px] text-[#8c978e] transition-colors hover:bg-[#edf2e7] hover:text-brand',
           copied && 'text-[#407543]',
+          result === 'failed' && 'text-danger',
           className,
         )}
         aria-label={title}
         onClick={copy}
       >
-        {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+        {copied ? (
+          <Check size={13} aria-hidden="true" />
+        ) : result === 'failed' ? (
+          <X size={13} aria-hidden="true" />
+        ) : (
+          <Copy size={13} aria-hidden="true" />
+        )}
       </button>
     </Tooltip>
   );
@@ -412,12 +425,12 @@ export function Skeleton() {
 const EMPTY =
   'flex flex-col items-center gap-3.5 px-7 py-17 text-center text-[#81917f] [&_h3]:text-[#3d5343] [&_p]:max-w-[640px] [&_p]:whitespace-pre-wrap [&_p]:wrap-anywhere';
 
-export function ErrorState({ error, retry }) {
+export function ErrorState({ error, retry, title }) {
   useLocale();
   return (
     <div className={EMPTY}>
       <CircleHelp size={30} />
-      <h3>{t('연결을 확인해 주세요')}</h3>
+      <h3>{title || t('연결을 확인해 주세요')}</h3>
       <p>{error?.message || error}</p>
       {retry && (
         <Button onClick={retry} icon={RefreshCw}>
@@ -444,7 +457,11 @@ export const bytes = (n) =>
   typeof n === 'number'
     ? n >= 1073741824
       ? `${(n / 1073741824).toFixed(2)} GB`
-      : `${(n / 1048576).toFixed(1)} MB`
+      : n >= 1048576 || n < 0
+        ? `${(n / 1048576).toFixed(1)} MB`
+        : n >= 1024
+          ? `${(n / 1024).toFixed(1)} KB`
+          : `${n} B`
     : n || '—';
 
 export const containerName = (r) => (r.Names?.[0] || r.Id?.slice(0, 12) || '').replace(/^\//, '');
