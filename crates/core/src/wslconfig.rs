@@ -2,7 +2,7 @@
 //! `[experimental]` autoMemoryReclaim) while preserving every other section, key and comment.
 use crate::runner::{args, command, Opts};
 use crate::web::invalid;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -92,7 +92,7 @@ pub fn validate(cfg: &WslConfig) -> Result<()> {
     let max_cpus = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(64).max(64);
     if let Some(p) = cfg.processors {
         if p == 0 || p > max_cpus {
-            return Err(invalid(&format!("CPU 코어 수는 1~{max_cpus} 사이로 입력해 주세요.")));
+            return Err(invalid(format!("CPU 코어 수는 1~{max_cpus} 사이로 입력해 주세요.")));
         }
     }
     if let Some(m) = cfg.memory_gb {
@@ -191,9 +191,19 @@ pub fn update_text(existing: &str, cfg: &WslConfig) -> String {
     }
 }
 
+/// Only a missing file counts as empty. Any other failure (locked, UTF-16) must stop a save, which would
+/// otherwise replace the user's settings with Naru's alone.
+async fn read_text(path: &Path) -> Result<String> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(text) => Ok(text.trim_start_matches('\u{feff}').to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("{} 파일을 읽을 수 없습니다. UTF-8 형식인지, 다른 프로그램이 열고 있는지 확인해 주세요.", path.display())),
+    }
+}
+
 pub async fn load() -> Result<WslConfigView> {
     let path = config_path();
-    let text = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+    let text = read_text(&path).await?;
     let host_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     Ok(WslConfigView { path: path.to_string_lossy().into_owned(), host_cpus, config: parse(&text) })
 }
@@ -206,7 +216,7 @@ pub async fn save(cfg: WslConfig) -> Result<WslConfigView> {
 }
 
 async fn save_to(path: &Path, cfg: &WslConfig) -> Result<()> {
-    let existing = tokio::fs::read_to_string(path).await.unwrap_or_default();
+    let existing = read_text(path).await?;
     let updated = update_text(&existing, cfg);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -281,5 +291,20 @@ mod tests {
         let initial = "[wsl2]\nmemory=48GB\n\n[experimental]\nautoMemoryReclaim=gradual\nsparseVhd=true\n";
         let cfg = WslConfig { processors: None, memory_gb: Some(48), auto_memory_reclaim: None };
         assert_eq!(update_text(initial, &cfg), "[wsl2]\r\nmemory=48GB\r\n\r\n[experimental]\r\nsparseVhd=true\r\n");
+    }
+
+    /// Saving rewrites .wslconfig, so a file in another encoding must not be taken for an empty one.
+    #[tokio::test]
+    async fn an_unreadable_wslconfig_is_not_overwritten() {
+        let file = std::env::temp_dir().join(format!("naru-wslconfig-{}", uuid::Uuid::new_v4()));
+        assert_eq!(read_text(&file).await.unwrap(), "");
+        std::fs::write(&file, "\u{feff}[wsl2]\nmemory=8GB\n").unwrap();
+        assert_eq!(parse(&read_text(&file).await.unwrap()).memory_gb, Some(8));
+        let utf16 = [0xff, 0xfe, b'[', 0, b'w', 0];
+        std::fs::write(&file, utf16).unwrap();
+        let cfg = WslConfig { processors: Some(2), memory_gb: None, auto_memory_reclaim: None };
+        assert!(save_to(&file, &cfg).await.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), utf16);
+        std::fs::remove_file(&file).unwrap();
     }
 }

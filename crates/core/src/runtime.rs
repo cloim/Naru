@@ -60,6 +60,10 @@ pub async fn http_client(timeout: Duration) -> Result<reqwest::Client> {
 }
 
 pub fn proxied_client(proxy: &crate::state::Proxy, timeout: Duration) -> Result<reqwest::Client> {
+    Ok(proxied_builder(proxy, timeout)?.build()?)
+}
+
+pub fn proxied_builder(proxy: &crate::state::Proxy, timeout: Duration) -> Result<reqwest::ClientBuilder> {
     let mut builder = reqwest::Client::builder().timeout(timeout).connect_timeout(Duration::from_secs(15));
     let no_proxy = reqwest::NoProxy::from_string(&proxy.no_proxy);
     if !proxy.http.trim().is_empty() {
@@ -70,7 +74,7 @@ pub fn proxied_client(proxy: &crate::state::Proxy, timeout: Duration) -> Result<
         let p = reqwest::Proxy::https(proxy.https.trim()).map_err(|e| anyhow!("HTTPS 프록시 주소를 확인해 주세요: {e}"))?;
         builder = builder.proxy(p.no_proxy(no_proxy));
     }
-    Ok(builder.build()?)
+    Ok(builder)
 }
 
 /// Turns a connection failure into guidance a user can act on.
@@ -95,23 +99,47 @@ pub async fn download(url: &str, dest: &Path, log: Option<&Log>) -> Result<()> {
         "{}.partial",
         dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
     ));
-    let mut file = tokio::fs::File::create(&temp).await?;
-    let (mut bytes, mut last) = (0u64, Instant::now());
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        bytes += chunk.len() as u64;
-        file.write_all(&chunk).await?;
-        if last.elapsed() > Duration::from_secs(2) {
-            if let Some(log) = log {
-                log(&format!("다운로드 {:.1} MB\n", bytes as f64 / 1_048_576.0));
+    let received = async {
+        let mut file = tokio::fs::File::create(&temp).await?;
+        let (mut bytes, mut last) = (0u64, Instant::now());
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            bytes += chunk.len() as u64;
+            file.write_all(&chunk).await?;
+            if last.elapsed() > Duration::from_secs(2) {
+                if let Some(log) = log {
+                    log(&format!("다운로드 {:.1} MB\n", bytes as f64 / 1_048_576.0));
+                }
+                last = Instant::now();
             }
-            last = Instant::now();
         }
+        file.flush().await?;
+        anyhow::Ok(())
     }
-    file.flush().await?;
-    drop(file);
+    .await;
+    if let Err(e) = received {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(e);
+    }
     tokio::fs::rename(&temp, dest).await?;
+    Ok(())
+}
+
+/// A cached download checked against its official SHA-256. A cached file that does not match, such as one cut
+/// short, is downloaded once more, so it cannot fail every later attempt.
+pub async fn download_verified(url: &str, dest: &Path, expected: &str, log: &Log) -> Result<()> {
+    if dest.exists() {
+        if sha256(dest).await? == expected {
+            return Ok(());
+        }
+        log(&format!("저장된 {} 파일이 공식 SHA256과 달라 다시 받습니다.\n", dest.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    download(url, dest, Some(log)).await?;
+    if sha256(dest).await? != expected {
+        let _ = tokio::fs::remove_file(dest).await;
+        bail!("{} SHA256 검증 실패.", dest.file_name().unwrap_or_default().to_string_lossy());
+    }
     Ok(())
 }
 
@@ -211,13 +239,19 @@ pub fn merge_kubeconfig(mut existing: serde_yaml::Value, naru: &serde_yaml::Valu
 
 /// Plain `kubectl` and other tools read ~/.kube/config, as they do with Docker Desktop's cluster.
 async fn merge_user_kubeconfig(naru: &serde_yaml::Value) -> Result<()> {
-    let dir = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".kube");
+    merge_kubeconfig_file(&std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".kube"), naru).await
+}
+
+async fn merge_kubeconfig_file(dir: &Path, naru: &serde_yaml::Value) -> Result<()> {
     let file = dir.join("config");
     let existing = match tokio::fs::read_to_string(&file).await {
         Ok(text) if !text.trim().is_empty() => {
             serde_yaml::from_str(&text).with_context(|| format!("{} 형식을 읽을 수 없어 합치지 않았습니다.", file.display()))?
         }
-        _ => serde_yaml::Value::Null,
+        Ok(_) => serde_yaml::Value::Null,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_yaml::Value::Null,
+        // Any other failure would replace the user's clusters with the naru one alone.
+        Err(e) => return Err(e).with_context(|| format!("{} 파일을 읽을 수 없어 합치지 않았습니다.", file.display())),
     };
     let merged = serde_yaml::to_string(&merge_kubeconfig(existing, naru))?;
     tokio::fs::create_dir_all(&dir).await?;
@@ -247,6 +281,19 @@ pub async fn install(log: &Log) -> Result<()> {
             bail!("공식 릴리스 배포판 SHA256 검증 실패.");
         }
     }
+    let result = install_distribution(&tar, log).await;
+    // It was not installed above, so whatever is registered now is this attempt's half-finished one, which
+    // would refuse every retry as already installed.
+    if result.is_err() && distributions(false).await.is_ok_and(|all| all.iter().any(|d| d == DISTRO)) {
+        log("설치하지 못한 배포판을 정리합니다. 다시 설치할 수 있습니다.\n");
+        if let Err(e) = command("wsl.exe", &args(["--unregister", DISTRO]), Opts::timeout(60)).await {
+            log(&format!("배포판 정리 실패: {e}\n"));
+        }
+    }
+    result
+}
+
+async fn install_distribution(tar: &Path, log: &Log) -> Result<()> {
     let location = data().join("wsl");
     tokio::fs::create_dir_all(&location).await?;
     let import = args(["--import", DISTRO, &location.to_string_lossy(), &tar.to_string_lossy(), "--version", "2"]);
@@ -505,12 +552,7 @@ pub async fn start_kubernetes(log: &Log) -> Result<()> {
             .ok_or_else(|| anyhow!("k3s 체크섬 항목이 없습니다."))?
             .to_string();
         let binary = cache.join("k3s");
-        if !binary.exists() {
-            download(&format!("{url}/k3s"), &binary, Some(log)).await?;
-        }
-        if sha256(&binary).await? != expected {
-            bail!("k3s SHA256 검증 실패.");
-        }
+        download_verified(&format!("{url}/k3s"), &binary, &expected, log).await?;
         let linux = wsl(&args(["wslpath", "-a", &binary.to_string_lossy()]), Opts::default()).await?;
         wsl(&args(["cp", &linux, "/usr/local/bin/k3s"]), Opts::default()).await?;
         wsl(&args(["chmod", "755", "/usr/local/bin/k3s"]), Opts::default()).await?;
@@ -564,13 +606,30 @@ pub fn snapshot_trust_file(id: &str) -> std::path::PathBuf {
 pub async fn snapshot(name: &str, log: &Log) -> Result<()> {
     require_managed()?;
     let s = status().await?;
+    if s["running"] == true {
+        stop(log).await?;
+    }
+    let result = export_snapshot(name, log).await;
+    if result.is_ok() {
+        log("일관된 정지 상태의 스냅샷 저장 완료.\n");
+    }
+    if s["ready"] == true {
+        if let Err(e) = start(log).await {
+            // The snapshot's own failure is the one to report.
+            result?;
+            return Err(e.context("스냅샷은 저장했지만 엔진을 다시 시작하지 못했습니다"));
+        }
+    }
+    result.map(|_| ())
+}
+
+/// Exports the stopped distribution as a listed snapshot and returns its id. A failed export leaves no archive
+/// behind: without its record the screen would not show it, yet it would keep taking gigabytes.
+pub async fn export_snapshot(name: &str, log: &Log) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     let dir = data().join("snapshots");
     let file = dir.join(format!("{id}.tar"));
     tokio::fs::create_dir_all(&dir).await?;
-    if s["running"] == true {
-        stop(log).await?;
-    }
     let result = async {
         command("wsl.exe", &args(["--export", DISTRO, &file.to_string_lossy()]), Opts::timeout(15 * 60).log(log)).await?;
         let bytes = tokio::fs::metadata(&file).await?.len();
@@ -593,14 +652,31 @@ pub async fn snapshot(name: &str, log: &Log) -> Result<()> {
             }),
         )
         .await?;
-        log("일관된 정지 상태의 스냅샷 저장 완료.\n");
-        Ok(())
+        anyhow::Ok(())
     }
     .await;
-    if s["ready"] == true {
-        start(log).await?;
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&file).await;
+        let _ = tokio::fs::remove_file(snapshot_trust_file(&id)).await;
+        return Err(e);
     }
-    result
+    Ok(id)
+}
+
+/// Deletes a snapshot's archive, record and trusted digest. Files already gone are not an error, so a record
+/// whose archive was removed by hand can still be cleared.
+pub async fn delete_snapshot(id: &str) -> Result<()> {
+    let dir = data().join("snapshots");
+    // The record goes last: while any part is left, the screen still lists the snapshot.
+    for file in [dir.join(format!("{id}.tar")), snapshot_trust_file(id), dir.join(format!("{id}.json"))] {
+        match tokio::fs::remove_file(&file).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("{} 파일을 삭제할 수 없습니다.", file.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -646,5 +722,35 @@ mod tests {
         let kept: Value = serde_json::from_str(&merge_dockerd_crun(manual_runc).unwrap()).unwrap();
         assert_eq!(kept["default-runtime"], "runc");
         assert_eq!(kept["runtimes"]["crun"]["path"], "/usr/bin/crun");
+    }
+
+    /// Merging rewrites ~/.kube/config, so a file that cannot be read must stop it.
+    #[tokio::test]
+    async fn an_unreadable_kubeconfig_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("naru-kube-{}", uuid::Uuid::new_v4()));
+        let naru: serde_yaml::Value = serde_yaml::from_str(
+            "clusters: [{name: naru, cluster: {}}]\ncontexts: [{name: naru, context: {}}]\nusers: [{name: naru, user: {}}]\n",
+        )
+        .unwrap();
+        merge_kubeconfig_file(&dir, &naru).await.unwrap();
+        assert!(std::fs::read_to_string(dir.join("config")).unwrap().contains("naru"));
+        for broken in [&b"clusters: [unclosed"[..], &[0xff, 0xfe, b'a', 0]] {
+            std::fs::write(dir.join("config"), broken).unwrap();
+            assert!(merge_kubeconfig_file(&dir, &naru).await.is_err());
+            assert_eq!(std::fs::read(dir.join("config")).unwrap(), broken);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_verified_download_is_reused_without_the_network() {
+        let file = std::env::temp_dir().join(format!("naru-dl-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "abc").unwrap();
+        let log: Log = std::sync::Arc::new(|_| {});
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        download_verified("http://127.0.0.1:1/none", &file, hash, &log).await.unwrap();
+        // A damaged copy is fetched again; here that fails, and nothing half-written stays behind.
+        assert!(download_verified("http://127.0.0.1:1/none", &file, &"0".repeat(64), &log).await.is_err());
+        std::fs::remove_file(&file).unwrap();
     }
 }

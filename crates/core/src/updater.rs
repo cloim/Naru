@@ -88,14 +88,21 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     parse_semver(latest) > parse_semver(current)
 }
 
+/// Goes through the proxy from settings like Naru's other downloads. Broken settings must not block an update
+/// that may fix them, so then it connects directly. A link that stops sending gives up after 30 seconds.
+async fn client(timeout: Duration) -> Result<reqwest::Client> {
+    let proxy = crate::state::settings().await.map(|s| s.proxy).unwrap_or_default();
+    crate::runtime::proxied_builder(&proxy, timeout)?
+        .user_agent("Naru-App")
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        .context("HTTP 클라이언트 생성 실패")
+}
+
 /// Checks the latest GitHub release.
 pub async fn check_for_updates() -> Result<ReleaseInfo> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    let client = reqwest::Client::builder()
-        .user_agent("Naru-App")
-        .timeout(Duration::from_secs(10))
-        .build()
-        .context("HTTP 클라이언트 생성 실패")?;
+    let client = client(Duration::from_secs(15)).await?;
 
     let resp = client.get(&url).send().await.context("GitHub API 요청 실패")?;
     if !resp.status().is_success() {
@@ -143,11 +150,7 @@ pub async fn download_update(info: &ReleaseInfo) -> Result<PathBuf> {
     let Some(sha256) = info.sha256.as_deref() else {
         bail!("릴리스에 설치 파일의 SHA-256 정보가 없어 자동 설치를 중단했습니다.");
     };
-    let client = reqwest::Client::builder()
-        .user_agent("Naru-App")
-        .timeout(Duration::from_secs(120))
-        .build()
-        .context("다운로드 클라이언트 생성 실패")?;
+    let client = client(Duration::from_secs(15 * 60)).await?;
 
     let resp = client.get(download_url).send().await.context("설치 파일 다운로드 연결 실패")?;
     if !resp.status().is_success() {

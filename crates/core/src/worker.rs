@@ -1,5 +1,5 @@
 //! A job worker process: `naru --worker <id>` runs one persisted job and records how it ended.
-use crate::containers::{is_container_locked, load_container_locks};
+use crate::containers::{batch_set_container_locks, is_container_locked, load_container_locks};
 use crate::context::{remote_target, with_target, Target};
 use crate::engine::{self, cli, close_remote_connections};
 use crate::extensions::{install_extension, uninstall_extension};
@@ -7,9 +7,9 @@ use crate::forwarding::{create_forward, remove_forward, stop_forward};
 use crate::jobs::{assert_job_target, jobs_dir, now, validate_job};
 use crate::projects::{self, find_project, save_managed_project, LABEL_PROJECT, LABEL_SERVICE};
 use crate::registry::ensure_credential_helper;
-use crate::runner::{args, command, wsl, Log, Opts};
-use crate::runtime::{self, download, kubectl, require_ready, sha256};
-use crate::state::{atomic_json, data, read_json, save_settings, DISTRO};
+use crate::runner::{args, command, distributions, wsl, Log, Opts};
+use crate::runtime::{self, download_verified, kubectl, require_ready, sha256};
+use crate::state::{atomic_json, data, read_json, save_settings, Settings, DISTRO};
 use crate::tools::{ensure_windows_tool, sync_cli_proxies, user_docker_config};
 use anyhow::{bail, Result};
 use regex::Regex;
@@ -93,9 +93,9 @@ pub async fn run_worker(id: &str) -> i32 {
             0
         }
         Err(e) => {
-            log(&format!("\n오류: {e}\n"));
+            log(&format!("\n오류: {e:#}\n"));
             job["state"] = "failed".into();
-            job["error"] = e.to_string().into();
+            job["error"] = format!("{e:#}").into();
             1
         }
     };
@@ -115,7 +115,7 @@ async fn wslpath(path: &str) -> Result<String> {
 }
 
 fn windows_path(value: &str) -> bool {
-    Regex::new(r"^[a-zA-Z]:[\\/]").unwrap().is_match(value)
+    matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
 }
 
 /// The screen creates containers with `--mount`, which needs an existing source, so a missing folder is
@@ -168,12 +168,19 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
             if file.exists() {
                 bail!("대상 파일이 이미 있습니다. 새 파일 이름을 지정해 주세요.");
             }
-            tokio::fs::create_dir_all(file.parent().unwrap()).await?;
-            cli(
+            if let Some(parent) = file.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let saved = cli(
                 &args(["save", "-o", &wslpath(s(p, "file")).await?, s(p, "image")]),
                 long(),
             )
-            .await?;
+            .await;
+            if let Err(e) = saved {
+                // The file did not exist before, so a partial one is ours, and it would refuse the next try.
+                let _ = tokio::fs::remove_file(file).await;
+                return Err(e);
+            }
             log(&format!("이미지 저장 완료: {}\n", s(p, "file")));
         }
         "importImage" => {
@@ -257,7 +264,9 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
         "pruneResources" => {
             log("미사용 리소스 정리를 시작합니다.\n");
             // 1. 잠금 설정된 컨테이너 목록 확인
-            let mut locks = load_container_locks().await.unwrap_or_default();
+            // 잠금 목록을 읽지 못하면 보호할 컨테이너를 알 수 없으므로 아무것도 삭제하지 않는다.
+            let mut locks = load_container_locks().await?;
+            let mut failures = 0;
             if let Some(keep) = p["keepContainers"].as_array() {
                 for k in keep {
                     if let Some(s) = k.as_str() {
@@ -283,6 +292,7 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
                         } else {
                             log(&format!("중지된 컨테이너 삭제: {name}\n"));
                             if let Err(e) = engine::container_action(id, "remove", log).await {
+                                failures += 1;
                                 log(&format!("컨테이너 삭제 실패 ({name}): {e}\n"));
                             } else {
                                 removed_containers += 1;
@@ -297,7 +307,7 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
 
             // 3. 컨테이너가 없는 프로젝트(소속 컨테이너 0개) 정리
             let current_containers = engine::list("containers").await?;
-            let project_list = projects::list_projects(&current_containers).await.unwrap_or_default();
+            let project_list = projects::list_projects(&current_containers).await?;
             let mut removed_projects = 0;
             for proj in project_list {
                 let members = projects::members(&current_containers, &proj.name);
@@ -310,6 +320,7 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
                     }
                     log(&format!("컨테이너 없는 프로젝트 정리: {}\n", proj.name));
                     if let Err(e) = projects::forget_project(&proj.name, &current_containers).await {
+                        failures += 1;
                         log(&format!("프로젝트 정리 실패 ({}): {e}\n", proj.name));
                     } else {
                         removed_projects += 1;
@@ -322,6 +333,7 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
 
             // 4. 미사용 네트워크 정리
             if let Err(e) = cli(&args(["network", "prune", "-f"]), long()).await {
+                failures += 1;
                 log(&format!("네트워크 정리 오류: {e}\n"));
             } else {
                 log("미사용 네트워크 정리 완료.\n");
@@ -333,6 +345,7 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
                 img_args.push("-a".to_string());
             }
             if let Err(e) = cli(&args(img_args), long()).await {
+                failures += 1;
                 log(&format!("이미지 정리 오류: {e}\n"));
             } else {
                 log("미사용 이미지 정리 완료.\n");
@@ -341,12 +354,16 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
             // 6. 볼륨 정리 (요청된 경우)
             if p["volumes"] == true {
                 if let Err(e) = cli(&args(["volume", "prune", "-f"]), long()).await {
+                    failures += 1;
                     log(&format!("볼륨 정리 오류: {e}\n"));
                 } else {
                     log("미사용 볼륨 정리 완료.\n");
                 }
             }
 
+            if failures > 0 {
+                bail!("미사용 리소스 정리 중 {failures}건이 실패했습니다. 로그를 확인해 주세요.");
+            }
             log("미사용 리소스 정리(Prune) 완료.\n");
         }
         "pruneImages" => {
@@ -498,9 +515,7 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
         }
         "snapshot" => runtime::snapshot(s(p, "name"), log).await?,
         "deleteSnapshot" => {
-            let dir = data().join("snapshots");
-            tokio::fs::remove_file(dir.join(format!("{}.tar", s(p, "id")))).await?;
-            tokio::fs::remove_file(dir.join(format!("{}.json", s(p, "id")))).await?;
+            runtime::delete_snapshot(s(p, "id")).await?;
         }
         "restoreSnapshot" => restore_snapshot(s(p, "id"), log).await?,
         _ => bail!("Unknown job"),
@@ -619,16 +634,134 @@ async fn update_container(job_id: &str, p: &Value, log: &Log) -> Result<()> {
         }
     }
 
-    let host = &inspect["HostConfig"];
-    let config = &inspect["Config"];
-    let mut unsupported = vec![];
+    // What the old image itself sets; None when that image is gone.
+    let image = engine::inspect("images", s(inspect, "Image")).await.ok();
+    let image_config = image.as_ref().map(|i| &i.get(0).unwrap_or(i)["Config"]).unwrap_or(&Value::Null);
+    let unsupported = unsupported_settings(inspect, image_config);
+    if !unsupported.is_empty() {
+        bail!(
+            "이 컨테이너는 편집 화면에서 보존할 수 없는 고급 설정을 사용합니다: {}. Compose 파일이나 Docker CLI에서 변경해 주세요.",
+            unsupported.join(", ")
+        );
+    }
+
+    let old_id = s(inspect, "Id");
+    let original_name = s(inspect, "Name").trim_start_matches('/');
+    if original_name.is_empty() || old_id.is_empty() {
+        bail!("기존 컨테이너 이름을 확인할 수 없습니다.");
+    }
+    let requested_name = p["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(original_name);
+    let containers = engine::list("containers").await?;
+    if requested_name != original_name && name_taken(&containers, requested_name, old_id) {
+        bail!("{requested_name} 이름을 다른 컨테이너가 사용하고 있습니다. 다른 이름을 입력해 주세요.");
+    }
+    let was_locked = is_container_locked(&load_container_locks().await?, &json!({ "Id": old_id, "Names": [original_name] }));
+    let was_running = inspect["State"]["Running"].as_bool().unwrap_or(false);
+    let was_paused = inspect["State"]["Paused"].as_bool().unwrap_or(false);
+    let suffix: String = job_id.chars().take(8).collect();
+    let backup_name = format!("{original_name}.naru-backup-{suffix}");
+
+    // The new container is made first, beside the old one: a missing image, a bad path or a refused option ends
+    // here with the old container untouched and still running.
+    let mut create_input = without_image_defaults(p, inspect, image_config);
+    create_input["name"] = format!("{requested_name}.naru-new-{suffix}").into();
+    let mut create_args = container_create_args(&create_input).await?;
+    preserve_settings(&mut create_args, &create_input, inspect, image_config);
+    log("새 설정으로 컨테이너를 만듭니다.\n");
+    let created = cli(&create_args, Opts::timeout(15 * 60).log(log)).await?;
+    // Everything below names containers by id, so nothing but these two can be changed or removed.
+    let new_id = created.lines().last().unwrap_or_default().trim().to_string();
+    if new_id.len() < 12 || !new_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("새 컨테이너 id를 확인할 수 없습니다: {created}");
+    }
+    let step = |words: &[&str]| {
+        let words = args(words.iter().copied());
+        async move { cli(&words, Opts::timeout(60).log(log)).await }
+    };
+
+    let apply = async {
+        if was_paused {
+            step(&["unpause", old_id]).await?;
+        }
+        if was_running {
+            log("기존 컨테이너를 중지합니다.\n");
+            step(&["stop", "--time", "10", old_id]).await?;
+        }
+        step(&["rename", old_id, &backup_name]).await?;
+        log(&format!("기존 컨테이너 임시 보관: {backup_name}\n"));
+        step(&["rename", &new_id, requested_name]).await?;
+        // A stopped container is started too when the change was made to get it running.
+        if was_running || p["start"] == true {
+            step(&["start", &new_id]).await?;
+            if was_paused {
+                step(&["pause", &new_id]).await?;
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(error) = apply {
+        log("새 설정 적용 실패, 기존 컨테이너를 복구합니다.\n");
+        let restored = async {
+            if let Err(e) = step(&["rm", "-f", &new_id]).await {
+                log(&format!("새 컨테이너 정리 실패: {e}\n"));
+            }
+            let now = engine::inspect("containers", old_id).await?;
+            let now = now.get(0).unwrap_or(&now);
+            if s(now, "Name").trim_start_matches('/') != original_name {
+                step(&["rename", old_id, original_name]).await?;
+            }
+            if was_running && now["State"]["Running"] != true {
+                step(&["start", old_id]).await?;
+            }
+            if was_paused && now["State"]["Paused"] != true {
+                step(&["pause", old_id]).await?;
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        match restored {
+            Ok(()) => bail!("설정 적용에 실패하여 기존 컨테이너를 복구했습니다: {error}"),
+            Err(e) => bail!(
+                "설정 적용에 실패했고 기존 컨테이너도 자동으로 복구하지 못했습니다. {original_name} 또는 {backup_name} 이름의 컨테이너를 확인해 주세요.\n적용 오류: {error}\n복구 오류: {e}"
+            ),
+        }
+    }
+    if was_locked {
+        // The lock may be kept by the old id, which is about to go.
+        if let Err(e) = batch_set_container_locks(&[new_id, requested_name.to_string()], true).await {
+            log(&format!("정리 잠금을 새 컨테이너로 옮기지 못했습니다: {e}\n"));
+        }
+    }
+    // The change is done; a leftover backup is worth a line in the log, not a failed job.
+    if let Err(e) = step(&["rm", old_id]).await {
+        log(&format!("이전 컨테이너({backup_name})를 삭제하지 못했습니다. 직접 삭제해 주세요: {e}\n"));
+    }
+    log("컨테이너 설정 변경 완료.\n");
+    Ok(())
+}
+
+/// Whether a container other than `own_id` has this name.
+fn name_taken(containers: &Value, name: &str, own_id: &str) -> bool {
+    containers.as_array().into_iter().flatten().any(|c| {
+        let id = s(c, "Id");
+        let own = !id.is_empty() && own_id.starts_with(id);
+        !own && c["Names"].as_array().into_iter().flatten().any(|n| n.as_str().is_some_and(|n| n.trim_start_matches('/') == name))
+    })
+}
+
+/// Settings the edit screen neither shows nor carries over. Recreating would drop them without a word.
+fn unsupported_settings(inspect: &Value, image: &Value) -> Vec<&'static str> {
+    let (host, config) = (&inspect["HostConfig"], &inspect["Config"]);
+    let mut found = vec![];
     for (key, label) in [
         ("Privileged", "privileged"),
         ("ReadonlyRootfs", "읽기 전용 루트 파일시스템"),
         ("AutoRemove", "자동 삭제"),
+        ("Init", "init 프로세스"),
     ] {
         if host[key] == true {
-            unsupported.push(label);
+            found.push(label);
         }
     }
     for (key, label) in [
@@ -640,146 +773,142 @@ async fn update_container(job_id: &str, p: &Value, log: &Log) -> Result<()> {
         ("Ulimits", "ulimit"),
         ("ExtraHosts", "추가 호스트"),
         ("Links", "컨테이너 링크"),
+        ("GroupAdd", "추가 그룹"),
+        ("Dns", "DNS"),
+        ("DnsSearch", "DNS 검색 도메인"),
+        ("DnsOptions", "DNS 옵션"),
     ] {
         if host[key].as_array().is_some_and(|items| !items.is_empty()) {
-            unsupported.push(label);
+            found.push(label);
         }
     }
-    if host["Tmpfs"]
-        .as_object()
-        .is_some_and(|items| !items.is_empty())
-    {
-        unsupported.push("tmpfs");
+    for (key, label) in [("Tmpfs", "tmpfs"), ("Sysctls", "sysctl")] {
+        if host[key].as_object().is_some_and(|items| !items.is_empty()) {
+            found.push(label);
+        }
+    }
+    if host["LogConfig"]["Config"].as_object().is_some_and(|items| !items.is_empty()) {
+        found.push("로그 옵션");
+    }
+    for (key, label) in [("PidMode", "PID 네임스페이스"), ("UTSMode", "UTS 네임스페이스"), ("CgroupParent", "cgroup"), ("CpusetCpus", "CPU 지정")] {
+        if !s(host, key).is_empty() {
+            found.push(label);
+        }
+    }
+    if !["", "private", "shareable"].contains(&s(host, "IpcMode")) {
+        found.push("IPC 네임스페이스");
+    }
+    // 64 MiB is what the engine gives every container.
+    if !matches!(host["ShmSize"].as_i64(), None | Some(0 | 67_108_864)) {
+        found.push("공유 메모리 크기");
+    }
+    if host["PidsLimit"].as_i64().is_some_and(|n| n > 0) || host["CpuShares"].as_i64().is_some_and(|n| n > 0) {
+        found.push("프로세스 수 또는 CPU 비중 제한");
     }
     if config["Tty"] == true || config["OpenStdin"] == true {
-        unsupported.push("대화형 입출력");
+        found.push("대화형 입출력");
     }
-    if inspect["NetworkSettings"]["Networks"]
-        .as_object()
-        .is_some_and(|networks| networks.len() > 1)
-    {
-        unsupported.push("다중 네트워크 연결");
+    let differs = |key: &str| !config[key].is_null() && config[key] != image[key];
+    if differs("Healthcheck") {
+        found.push("상태 확인 명령");
     }
-    if !unsupported.is_empty() {
-        bail!(
-            "이 컨테이너는 편집 화면에서 보존할 수 없는 고급 설정을 사용합니다: {}. Compose 파일이나 Docker CLI에서 변경해 주세요.",
-            unsupported.join(", ")
-        );
+    let set = |v: &Value| v.as_array().is_some_and(|parts| !parts.is_empty());
+    if set(&image["Entrypoint"]) && !set(&config["Entrypoint"]) {
+        found.push("비운 entrypoint");
     }
+    if differs("StopSignal") || !config["StopTimeout"].is_null() {
+        found.push("중지 신호 또는 대기 시간");
+    }
+    if inspect["Mounts"].as_array().into_iter().flatten().any(|m| !matches!(m["Type"].as_str(), None | Some("bind" | "volume"))) {
+        found.push("특수 마운트");
+    }
+    // The form edits one variable per line, so such a value would come back cut into pieces.
+    let image_env = image["Env"].as_array();
+    if config["Env"].as_array().into_iter().flatten().any(|line| {
+        line.as_str().is_some_and(|l| l.contains(['\n', '\r'])) && image_env.is_none_or(|env| !env.contains(line))
+    }) {
+        found.push("여러 줄 환경 변수");
+    }
+    if let Some(networks) = inspect["NetworkSettings"]["Networks"].as_object() {
+        if networks.len() > 1 {
+            found.push("다중 네트워크 연결");
+        }
+        if networks.values().any(|n| !s(&n["IPAMConfig"], "IPv4Address").is_empty() || !s(&n["IPAMConfig"], "IPv6Address").is_empty()) {
+            found.push("고정 IP 주소");
+        }
+    }
+    found.dedup();
+    found
+}
 
-    let original_name = inspect["Name"]
-        .as_str()
-        .unwrap_or_default()
-        .trim_start_matches('/');
-    if original_name.is_empty() {
-        bail!("기존 컨테이너 이름을 확인할 수 없습니다.");
+/// The form shows the container's full environment and command, including what its image had put there. Those
+/// parts are left to the image again, so a newer image brings its own versions of them.
+fn without_image_defaults(p: &Value, inspect: &Value, image: &Value) -> Value {
+    let mut input = p.clone();
+    if let (Some(env), Some(defaults)) = (input["env"].as_array_mut(), image["Env"].as_array()) {
+        env.retain(|line| !defaults.contains(line));
     }
-    let requested_name = p["name"]
-        .as_str()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(original_name);
-    let backup_name = format!(
-        "{original_name}.naru-backup-{}",
-        job_id.chars().take(8).collect::<String>()
-    );
-    let was_running = inspect["State"]["Running"].as_bool().unwrap_or(false);
-    let was_paused = inspect["State"]["Paused"].as_bool().unwrap_or(false);
+    let entrypoint_is_default = inspect["Config"]["Entrypoint"] == image["Entrypoint"];
+    if !image.is_null() && entrypoint_is_default && input["command"] == image["Cmd"] {
+        input["command"] = json!([]);
+    }
+    input
+}
 
-    if was_paused {
-        cli(&args(["unpause", s(p, "id")]), Opts::timeout(60).log(log)).await?;
+/// Carries over what the edit screen does not show, except values the image sets by itself.
+fn preserve_settings(create_args: &mut Vec<String>, p: &Value, inspect: &Value, image: &Value) {
+    let (host, config) = (&inspect["HostConfig"], &inspect["Config"]);
+    let custom = |key: &str| (image.is_null() || config[key] != image[key]).then(|| s(config, key)).filter(|v| !v.is_empty());
+    let mut options = vec![];
+    let mut option = |name: &str, value: &str| options.extend([name.to_string(), value.to_string()]);
+    if let Some(workdir) = custom("WorkingDir") {
+        option("--workdir", workdir);
     }
-    if was_running {
-        log("기존 컨테이너를 중지합니다.\n");
-        cli(
-            &args(["stop", "--time", "10", s(p, "id")]),
-            Opts::timeout(60).log(log),
-        )
-        .await?;
+    if let Some(user) = custom("User") {
+        option("--user", user);
     }
-    cli(
-        &args(["rename", s(p, "id"), &backup_name]),
-        Opts::timeout(60).log(log),
-    )
-    .await?;
-    log(&format!("기존 컨테이너 임시 보관: {backup_name}\n"));
-
-    let mut create_input = p.clone();
-    create_input["name"] = requested_name.into();
-    let mut create_args = container_create_args(&create_input).await?;
-    if let Some(workdir) = inspect["Config"]["WorkingDir"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-    {
-        create_args.splice(1..1, ["--workdir".into(), workdir.into()]);
+    let network = s(host, "NetworkMode");
+    // By default the hostname is the start of the container's own id, and the new container has its own.
+    let hostname = s(config, "Hostname");
+    let own_hostname = !hostname.is_empty() && !s(inspect, "Id").starts_with(hostname);
+    if own_hostname && !network.starts_with("container:") && network != "host" {
+        option("--hostname", hostname);
     }
-    if let Some(user) = inspect["Config"]["User"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-    {
-        create_args.splice(1..1, ["--user".into(), user.into()]);
-    }
-    if let Some(entrypoint) = inspect["Config"]["Entrypoint"]
-        .as_array()
-        .and_then(|value| value.first())
-        .and_then(Value::as_str)
-    {
-        create_args.splice(1..1, ["--entrypoint".into(), entrypoint.into()]);
-    }
-    if let Some(hostname) = inspect["Config"]["Hostname"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-    {
-        create_args.splice(1..1, ["--hostname".into(), hostname.into()]);
-    }
-    if let Some(network) = inspect["HostConfig"]["NetworkMode"]
-        .as_str()
-        .filter(|value| !value.is_empty() && *value != "default")
-    {
-        create_args.splice(1..1, ["--network".into(), network.into()]);
-    }
-    if let Some(labels) = labels {
-        for (key, value) in labels {
-            if let Some(value) = value.as_str() {
-                create_args.splice(1..1, ["--label".into(), format!("{key}={value}")]);
+    if !["", "default", "bridge"].contains(&network) {
+        option("--network", network);
+        let aliases = inspect["NetworkSettings"]["Networks"][network]["Aliases"].as_array();
+        for alias in aliases.into_iter().flatten().filter_map(Value::as_str) {
+            if !s(inspect, "Id").starts_with(alias) {
+                option("--network-alias", alias);
             }
         }
     }
-
-    let apply = async {
-        cli(&create_args, Opts::timeout(15 * 60).log(log)).await?;
-        // A stopped container is started too when the change was made to get it running.
-        if was_running || p["start"] == true {
-            cli(&args(["start", requested_name]), Opts::timeout(60).log(log)).await?;
-            if was_paused {
-                cli(&args(["pause", requested_name]), Opts::timeout(60).log(log)).await?;
-            }
+    for (key, value) in config["Labels"].as_object().into_iter().flatten() {
+        if let Some(text) = value.as_str().filter(|_| image["Labels"].get(key) != Some(value)) {
+            option("--label", &format!("{key}={text}"));
         }
-        anyhow::Ok(())
     }
-    .await;
-    if let Err(error) = apply {
-        log("새 설정 적용 실패, 기존 컨테이너를 복구합니다.\n");
-        let _ = cli(
-            &args(["rm", "-f", requested_name]),
-            Opts::timeout(60).log(log),
-        )
-        .await;
-        cli(
-            &args(["rename", &backup_name, original_name]),
-            Opts::timeout(60).log(log),
-        )
-        .await?;
-        if was_running {
-            cli(&args(["start", original_name]), Opts::timeout(60).log(log)).await?;
-            if was_paused {
-                cli(&args(["pause", original_name]), Opts::timeout(60).log(log)).await?;
-            }
+    let mut extra_command = vec![];
+    if image.is_null() || config["Entrypoint"] != image["Entrypoint"] {
+        let mut parts = config["Entrypoint"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        if let Some(program) = parts.next() {
+            option("--entrypoint", program);
+            // The option takes one word; the rest runs the same as the first words of the command.
+            extra_command.extend(parts.map(String::from));
         }
-        bail!("설정 적용에 실패하여 기존 컨테이너를 복구했습니다: {error}");
     }
-    cli(&args(["rm", &backup_name]), Opts::timeout(60).log(log)).await?;
-    log("컨테이너 설정 변경 완료.\n");
-    Ok(())
+    let retries = host["RestartPolicy"]["MaximumRetryCount"].as_i64().unwrap_or(0);
+    if retries > 0 && s(p, "restart") == "on-failure" && s(&host["RestartPolicy"], "Name") == "on-failure" {
+        if let Some(policy) = create_args.iter_mut().find(|a| *a == "on-failure") {
+            *policy = format!("on-failure:{retries}");
+        }
+    }
+    let command_len = p["command"].as_array().map_or(0, Vec::len);
+    if !extra_command.is_empty() {
+        let at = create_args.len() - command_len;
+        create_args.splice(at..at, extra_command);
+    }
+    create_args.splice(1..1, options);
 }
 
 async fn scan_image(id: &str, image: &str, log: &Log) -> Result<()> {
@@ -792,12 +921,7 @@ async fn scan_image(id: &str, image: &str, log: &Log) -> Result<()> {
     .is_err()
     {
         let tar = data().join("cache").join("trivy_0.72.0_Linux-64bit.tar.gz");
-        if !tar.exists() {
-            download(TRIVY_URL, &tar, Some(log)).await?;
-        }
-        if sha256(&tar).await? != TRIVY_SHA256 {
-            bail!("Trivy SHA256 검증 실패.");
-        }
+        download_verified(TRIVY_URL, &tar, TRIVY_SHA256, log).await?;
         let linux = wslpath(&tar.to_string_lossy()).await?;
         wsl(
             &args(["tar", "-xzf", &linux, "-C", "/usr/local/bin", "trivy"]),
@@ -806,12 +930,12 @@ async fn scan_image(id: &str, image: &str, log: &Log) -> Result<()> {
         .await?;
     }
     let input = format!("/var/lib/naru/scan-{id}.tar");
-    cli(
-        &args(["save", "-o", &input, image]),
-        Opts::timeout(15 * 60).log(log),
-    )
-    .await?;
     let result = async {
+        cli(
+            &args(["save", "-o", &input, image]),
+            Opts::timeout(15 * 60).log(log),
+        )
+        .await?;
         let scans = data().join("scans");
         tokio::fs::create_dir_all(&scans).await?;
         let report_file = scans.join(format!("{id}.json"));
@@ -847,7 +971,7 @@ async fn scan_image(id: &str, image: &str, log: &Log) -> Result<()> {
         anyhow::Ok(())
     }
     .await;
-    wsl(&args(["rm", "-f", &input]), Opts::default()).await?;
+    let _ = wsl(&args(["rm", "-f", &input]), Opts::default()).await;
     result
 }
 
@@ -965,16 +1089,14 @@ async fn restore_snapshot(id: &str, log: &Log) -> Result<()> {
             bail!("스냅샷 신뢰 해시 검증에 실패했습니다.");
         }
     }
+    // Checked while nothing has changed yet: settings from another version must not fail after the import.
+    Settings::parse(meta["settings"].clone())?;
     runtime::stop(log).await?;
-    let stamp = chrono::Utc::now().timestamp_millis();
-    let backup = dir.join(format!("pre-restore-{stamp}.tar"));
+    // An ordinary snapshot, so the screen lists it to restore or delete later.
+    let label = format!("복원 전 자동 백업: {}", s(&meta, "name").chars().take(60).collect::<String>());
+    let backup_id = runtime::export_snapshot(&label, log).await?;
+    let backup = dir.join(format!("{backup_id}.tar"));
     let location = data().join("wsl").to_string_lossy().into_owned();
-    command(
-        "wsl.exe",
-        &args(["--export", DISTRO, &backup.to_string_lossy()]),
-        Opts::timeout(15 * 60).log(log),
-    )
-    .await?;
     command(
         "wsl.exe",
         &args(["--unregister", DISTRO]),
@@ -1001,7 +1123,11 @@ async fn restore_snapshot(id: &str, log: &Log) -> Result<()> {
     .await;
     if let Err(e) = restored {
         log("복원 실패, 변경 전 배포판 복구를 시도합니다.\n");
-        command(
+        // The failed import may have registered the distribution, which would refuse the backup.
+        if distributions(false).await.is_ok_and(|all| all.iter().any(|d| d == DISTRO)) {
+            let _ = command("wsl.exe", &args(["--unregister", DISTRO]), Opts::timeout(60).log(log)).await;
+        }
+        let recovered = command(
             "wsl.exe",
             &args([
                 "--import",
@@ -1013,12 +1139,99 @@ async fn restore_snapshot(id: &str, log: &Log) -> Result<()> {
             ]),
             Opts::timeout(15 * 60).log(log),
         )
-        .await?;
-        return Err(e);
+        .await;
+        return match recovered {
+            Ok(_) => Err(e.context("스냅샷을 복원하지 못해 변경 전 배포판으로 되돌렸습니다")),
+            Err(again) => bail!(
+                "스냅샷을 복원하지 못했고 변경 전 배포판도 되돌리지 못했습니다. 백업 파일을 보관하고 있습니다: {}\n복원 오류: {e}\n복구 오류: {again}",
+                backup.display()
+            ),
+        };
     }
     log(&format!(
         "스냅샷 복원 완료. 변경 전 백업: {}\n",
         backup.display()
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain() -> Value {
+        json!({
+            "Id": "0123456789abcdef", "Name": "/web",
+            "Config": { "Image": "app:1", "Hostname": "0123456789ab", "Env": ["PATH=/bin", "MODE=dev"], "Cmd": ["serve"], "Entrypoint": ["/entry.sh"], "WorkingDir": "/app", "User": "", "Labels": { "from": "image", "mine": "yes" } },
+            "HostConfig": { "NetworkMode": "bridge", "IpcMode": "private", "ShmSize": 67108864, "RestartPolicy": { "Name": "on-failure", "MaximumRetryCount": 3 } },
+            "NetworkSettings": { "Networks": { "bridge": { "IPAMConfig": null } } },
+            "Mounts": [{ "Type": "volume", "Name": "data" }]
+        })
+    }
+
+    fn image_config() -> Value {
+        json!({ "Env": ["PATH=/bin"], "Cmd": ["serve"], "Entrypoint": ["/entry.sh"], "WorkingDir": "/app", "Labels": { "from": "image" } })
+    }
+
+    #[test]
+    fn recreating_refuses_settings_it_would_lose() {
+        assert!(unsupported_settings(&plain(), &image_config()).is_empty());
+        for (pointer, value) in [
+            ("Dns", json!(["1.1.1.1"])),
+            ("Sysctls", json!({ "net.core.somaxconn": "1024" })),
+            ("ShmSize", json!(1_073_741_824_i64)),
+            ("PidMode", json!("host")),
+            ("IpcMode", json!("host")),
+            ("Init", json!(true)),
+            ("PidsLimit", json!(100)),
+        ] {
+            let mut inspect = plain();
+            inspect["HostConfig"][pointer] = value;
+            assert_eq!(unsupported_settings(&inspect, &image_config()).len(), 1, "{pointer}");
+        }
+        let mut inspect = plain();
+        inspect["Config"]["Healthcheck"] = json!({ "Test": ["CMD", "true"] });
+        inspect["Config"]["Env"] = json!(["KEY=one\ntwo"]);
+        inspect["Config"]["Entrypoint"] = Value::Null;
+        inspect["Mounts"] = json!([{ "Type": "tmpfs", "Destination": "/tmp" }]);
+        inspect["NetworkSettings"]["Networks"]["bridge"]["IPAMConfig"] = json!({ "IPv4Address": "172.20.0.9" });
+        assert_eq!(unsupported_settings(&inspect, &image_config()).len(), 5);
+    }
+
+    #[test]
+    fn recreating_leaves_image_defaults_to_the_new_image() {
+        let input = json!({ "image": "app:2", "restart": "on-failure", "env": ["PATH=/bin", "MODE=prod"], "command": ["serve"] });
+        let input = without_image_defaults(&input, &plain(), &image_config());
+        assert_eq!(input["env"], json!(["MODE=prod"]));
+        assert_eq!(input["command"], json!([]));
+
+        let mut created = args(["create", "--restart", "on-failure", "app:2"]);
+        preserve_settings(&mut created, &input, &plain(), &image_config());
+        // Only the container's own label and the retry count remain; the old id-based hostname is not kept.
+        assert_eq!(created, args(["create", "--label", "mine=yes", "--restart", "on-failure:3", "app:2"]));
+    }
+
+    #[test]
+    fn a_custom_entrypoint_keeps_all_its_words() {
+        let mut inspect = plain();
+        inspect["Config"]["Entrypoint"] = json!(["sh", "-c", "run"]);
+        inspect["Config"]["Hostname"] = "db".into();
+        inspect["HostConfig"]["NetworkMode"] = "app-net".into();
+        inspect["NetworkSettings"]["Networks"] = json!({ "app-net": { "Aliases": ["db.local", "0123456789ab"] } });
+        let input = json!({ "image": "app:1", "restart": "no", "command": ["x"] });
+        let mut created = args(["create", "--restart", "no", "app:1", "x"]);
+        preserve_settings(&mut created, &input, &inspect, &image_config());
+        let joined = created.join(" ");
+        assert!(joined.ends_with("--entrypoint sh --restart no app:1 -c run x"), "{joined}");
+        assert!(joined.contains("--hostname db --network app-net --network-alias db.local --label"), "{joined}");
+        assert!(!joined.contains("0123456789ab"), "{joined}");
+    }
+
+    #[test]
+    fn a_taken_name_is_found_but_not_the_containers_own() {
+        let all = json!([{ "Id": "0123456789ab", "Names": ["/web"] }, { "Id": "ffff", "Names": ["/other"] }]);
+        assert!(name_taken(&all, "other", "0123456789abcdef"));
+        assert!(!name_taken(&all, "web", "0123456789abcdef"));
+        assert!(!name_taken(&all, "free", "0123456789abcdef"));
+    }
 }
