@@ -34,7 +34,7 @@ While Naru is running, open its address in a browser. Use the install option in 
 
 ### Updates
 
-**업데이트 확인** (Check for updates) in the tray menu looks for a new version on GitHub Releases. When one is available, the same menu item downloads and installs it.
+Naru looks for a new version on GitHub Releases after it starts, every six hours and when you open the tray menu. The first tray menu item shows the result: **최신 버전** (Up to date) is grayed out, and **업데이트 하기** (Update now) downloads and installs a new version. A notification tells you when one is found.
 
 ## Development
 
