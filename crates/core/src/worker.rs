@@ -74,7 +74,7 @@ pub async fn run_worker(id: &str) -> i32 {
         eprintln!("작업 실행 예약이 없습니다.");
         return 1;
     }
-    let result: Result<()> = with_target(target, async {
+    let result: Result<Option<&str>> = with_target(target, async {
         let kind = job["type"].as_str().unwrap_or_default().to_string();
         assert_job_target(&kind)?;
         let p = validate_job(&kind, &read_json(&input_file, None).await?)?;
@@ -88,8 +88,11 @@ pub async fn run_worker(id: &str) -> i32 {
     })
     .await;
     let code = match result {
-        Ok(()) => {
+        Ok(notice) => {
             job["state"] = "succeeded".into();
+            if let Some(notice) = notice {
+                job["notice"] = notice.into();
+            }
             0
         }
         Err(e) => {
@@ -131,7 +134,36 @@ fn check_mount_source(source: &str) -> Result<()> {
     }
 }
 
-async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Result<()> {
+/// Shown when a stop or removal found nothing left to do; the screens have a translation for it.
+const ALREADY_GONE: &str = "이미 삭제된 컨테이너입니다. 목록을 갱신했습니다.";
+
+/// A list can be older than the engine, for one when a `--rm` container ended meanwhile. Stopping or removing
+/// a container that is gone has the asked result, so it is Ok(true); any other action needs the container.
+fn settle_missing(action: &str, error: anyhow::Error) -> Result<bool> {
+    if !format!("{error:#}").to_ascii_lowercase().contains("no such container") {
+        return Err(error);
+    }
+    match action {
+        "stop" | "remove" => Ok(true),
+        _ => bail!("이미 삭제된 컨테이너라 작업할 수 없습니다. 목록을 새로 확인해 주세요."),
+    }
+}
+
+/// Runs one container action and tells whether the container was already gone.
+async fn act_on_container(id: &str, action: &str, log: &Log) -> Result<bool> {
+    let gone = match engine::container_action(id, action, log).await {
+        Ok(_) => false,
+        Err(e) => settle_missing(action, e)?,
+    };
+    if gone {
+        log(&format!("이미 삭제된 컨테이너입니다: {id}\n"));
+    }
+    Ok(gone)
+}
+
+/// Runs the job. A returned notice is something the person should know about a job that succeeded.
+async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Result<Option<&'static str>> {
+    let mut notice = None;
     let long = || Opts::timeout(15 * 60).log(log);
     match kind {
         "installRuntime" => runtime::install(log).await?,
@@ -197,12 +229,17 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
                 use futures_util::{stream, StreamExt};
                 let mut results = stream::iter(ids.iter().filter_map(Value::as_str))
                     .map(|cid| async move {
-                        (cid, engine::container_action(cid, action, log).await)
+                        (cid, act_on_container(cid, action, log).await)
                     })
                     .buffer_unordered(slots);
                 while let Some((cid, result)) = results.next().await {
                     match result {
-                        Ok(_) => ok += 1,
+                        Ok(gone) => {
+                            ok += 1;
+                            if gone {
+                                notice = Some(ALREADY_GONE);
+                            }
+                        }
                         Err(e) => {
                             failed += 1;
                             log(&format!("컨테이너 {action} 실패 ({cid}): {e}\n"));
@@ -213,8 +250,8 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
                 if failed > 0 {
                     bail!("컨테이너 작업 성공 {ok}개, 실패 {failed}개. 로그를 확인해 주세요.");
                 }
-            } else {
-                engine::container_action(s(p, "id"), action, log).await?;
+            } else if act_on_container(s(p, "id"), action, log).await? {
+                notice = Some(ALREADY_GONE);
             }
         }
         "pullImage" => {
@@ -462,7 +499,7 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
             let (name, action) = (s(p, "name"), s(p, "action"));
             if action == "delete" {
                 projects::delete_project(name, log).await?;
-                return Ok(());
+                return Ok(notice);
             }
             let containers = engine::list("containers").await?;
             let project = find_project(name, &containers).await?;
@@ -520,7 +557,7 @@ async fn execute(id: &str, kind: &str, p: &Value, log: &Log, slots: usize) -> Re
         "restoreSnapshot" => restore_snapshot(s(p, "id"), log).await?,
         _ => bail!("Unknown job"),
     }
-    Ok(())
+    Ok(notice)
 }
 
 async fn create_container(p: &Value, log: &Log) -> Result<()> {
@@ -1158,6 +1195,17 @@ async fn restore_snapshot(id: &str, log: &Log) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_or_removing_a_container_that_is_gone_succeeds() {
+        let missing = || anyhow::anyhow!("No such container: 42d8782e6027");
+        for action in ["stop", "remove"] {
+            assert!(settle_missing(action, missing()).is_ok_and(|gone| gone), "{action}");
+        }
+        assert!(settle_missing("start", missing()).is_err_and(|e| e.to_string().contains("이미 삭제된")));
+        // Any other failure stays a failure.
+        assert!(settle_missing("stop", anyhow::anyhow!("Docker API 응답 시간 초과")).is_err_and(|e| e.to_string().contains("시간 초과")));
+    }
 
     fn plain() -> Value {
         json!({

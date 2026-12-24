@@ -99,7 +99,13 @@ function Jobs({ openJob }) {
         flex: 1,
         valueFormatter: ({ value }) => formatDate(value),
       },
-      { field: 'error', headerName: t('결과'), minWidth: 250, flex: 1.2 },
+      {
+        field: 'error',
+        headerName: t('결과'),
+        minWidth: 250,
+        flex: 1.2,
+        valueGetter: ({ data: r }) => r.error || t(r.notice),
+      },
     ],
     [locale],
   );

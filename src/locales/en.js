@@ -161,6 +161,8 @@ export default {
   '연결을 확인해 주세요': 'Please check the connection',
   '다시 시도': 'Retry',
   'Naru 엔진이 꺼져 있습니다': 'Naru engine is stopped',
+  '이미 삭제된 컨테이너입니다. 목록을 갱신했습니다.':
+    'The container was already removed. The list has been refreshed.',
   '상태 확인 기록': 'Status checks',
   '독립 런타임이 설치되지 않았습니다': 'Standalone runtime is not installed',
   'Naru 엔진 시작': 'Start Naru engine',

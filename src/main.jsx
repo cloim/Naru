@@ -214,7 +214,8 @@ function Shell() {
     }
     return map;
   }, [active]);
-  const [failure, setFailure] = useState(null);
+  // 방금 끝난 작업 중 알릴 것: 실패했거나, 성공했어도 안내(notice)가 있는 작업.
+  const [outcome, setOutcome] = useState(null);
   const completedRef = useRef(null);
   useEffect(() => {
     const finished =
@@ -224,8 +225,11 @@ function Shell() {
         .join(',') || '';
     if (jobs.data && completedRef.current !== null && completedRef.current !== finished) {
       const previous = new Set(completedRef.current.split(','));
-      const failed = jobs.data.find((j) => j.state === 'failed' && !previous.has(j.id));
-      if (failed) setFailure(failed);
+      const fresh = jobs.data.filter((j) => !previous.has(j.id));
+      const told =
+        fresh.find((j) => j.state === 'failed') ||
+        fresh.find((j) => j.state === 'succeeded' && j.notice);
+      if (told) setOutcome(told);
       queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'jobs' });
     }
     if (jobs.data) completedRef.current = finished;
@@ -446,21 +450,29 @@ function Shell() {
                 </span>
               </button>
             )}
-            {failure && (
-              <div className="flex items-center gap-2 bg-red-50 px-9.5 text-[12px] text-red-800 max-tablet:px-4">
+            {outcome && (
+              <div
+                className={cn(
+                  'flex items-center gap-2 px-9.5 text-[12px] max-tablet:px-4',
+                  outcome.state === 'failed'
+                    ? 'bg-red-50 text-red-800'
+                    : 'bg-[#edf5e2] text-[#496d3e]',
+                )}
+              >
                 <button
                   className="min-w-0 flex-1 truncate py-2.5 text-left"
                   onClick={() => {
-                    setJobId(failure.id);
-                    setFailure(null);
+                    setJobId(outcome.id);
+                    setOutcome(null);
                   }}
                 >
                   <span role="status">
-                    {t(jobNames[failure.type]) || failure.type} {t('실패')} |{' '}
-                    {failure.error || t('진행 보기')}
+                    {t(jobNames[outcome.type]) || outcome.type}{' '}
+                    {outcome.state === 'failed' ? t('실패') : t('완료')} |{' '}
+                    {outcome.error || t(outcome.notice) || t('진행 보기')}
                   </span>
                 </button>
-                <button className="p-2" aria-label={t('닫기')} onClick={() => setFailure(null)}>
+                <button className="p-2" aria-label={t('닫기')} onClick={() => setOutcome(null)}>
                   <X size={16} />
                 </button>
               </div>

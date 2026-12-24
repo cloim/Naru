@@ -42,3 +42,4 @@ a_udp_forward_survives_a_client_that_left	udp-forward	먼저 떠난 클라이언
 containerd_prune_preview_skips_what_containers_use	containerd-prune	containerd 정리 미리보기가 사용 중인 볼륨과 네트워크를 미사용으로 표시하던 문제 수정
 tests/docker-run.test.js	docker-run-parse	docker run 명령의 옵션 값과 따옴표를 잘못 읽어 다른 이미지로 채우던 문제 수정
 tests/container-form.test.js	container-form	멈춘 컨테이너 편집 시 포트가 사라지고 복제 시 볼륨이 호스트 경로로 바뀌던 문제 수정
+stopping_or_removing_a_container_that_is_gone_succeeds	container-gone	이미 삭제된 컨테이너의 중지와 삭제가 원인을 알 수 없는 실패로 끝나던 문제 수정
