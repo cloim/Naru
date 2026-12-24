@@ -165,6 +165,9 @@ pub async fn report() -> String {
     report_part(&mut out, "WSL distributions", crate::runner::distributions(false).await.map(|d| d.join("\n")));
     let provenance = crate::state::read_json::<Value>(&crate::state::data().join("provenance.json"), Some(Value::Null)).await;
     report_part(&mut out, "runtime provenance", provenance.map(|p| serde_json::to_string_pretty(&p).unwrap_or_default()));
+    // Missing until a check fails for the first time.
+    let checks = tokio::fs::read_to_string(crate::status_log::file()).await.unwrap_or_default();
+    report_part(&mut out, "engine-status.log", Ok(last_lines(&checks, REPORT_LOG_LINES as usize)));
     let running = state.as_ref().is_ok_and(|s| s["running"] == true && s["managed"] == true);
     for name in ["engine", "agent", "kubernetes", "buildkit"] {
         let log = if running {

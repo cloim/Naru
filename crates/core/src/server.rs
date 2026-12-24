@@ -603,6 +603,7 @@ async fn open_external_url(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: 
 async fn diagnostics() -> ApiResult {
     let state = runtime::status().await?;
     let mut logs = serde_json::Map::new();
+    logs.insert("status".into(), log_tail(&crate::status_log::file(), 64 * 1024).await?.0.into());
     if state["running"] == true && state["managed"] == true {
         for name in ["engine", "kubernetes", "buildkit", "agent"] {
             logs.insert(name.into(), wsl_sh(&format!("tail -n 100 /var/log/naru/{name}.log 2>/dev/null || true"), Opts::default()).await?.into());

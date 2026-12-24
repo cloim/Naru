@@ -159,7 +159,14 @@ pub async fn status() -> Result<Value> {
             "pollSeconds": cfg.poll_seconds,
         }));
     }
-    let (all, running) = tokio::try_join!(distributions(false), distributions(true))?;
+    let asked = Instant::now();
+    let (all, running) = match tokio::try_join!(distributions(false), distributions(true)) {
+        Ok(lists) => lists,
+        Err(e) => {
+            crate::status_log::record(Some(&e.to_string()), false, asked.elapsed()).await;
+            return Err(e);
+        }
+    };
     let installed = all.iter().any(|d| d == DISTRO);
     let active = running.iter().any(|d| d == DISTRO);
     let (mut health, mut error) = (Value::Null, Value::Null);
@@ -174,6 +181,8 @@ pub async fn status() -> Result<Value> {
             Err(e) => error = e.to_string().into(),
         }
     }
+    crate::status_log::record(error.as_str(), active, asked.elapsed()).await;
+    // `running` without `ready` is an engine that did not answer in time, not one that is stopped.
     Ok(json!({
         "connection": "managed", "managed": true, "installed": installed, "running": active,
         "ready": !health.is_null(), "engine": cfg.engine, "kubernetes": cfg.kubernetes,

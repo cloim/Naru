@@ -161,6 +161,7 @@ export default {
   '연결을 확인해 주세요': 'Please check the connection',
   '다시 시도': 'Retry',
   'Naru 엔진이 꺼져 있습니다': 'Naru engine is stopped',
+  '상태 확인 기록': 'Status checks',
   '독립 런타임이 설치되지 않았습니다': 'Standalone runtime is not installed',
   'Naru 엔진 시작': 'Start Naru engine',
   '독립 런타임 설치': 'Install standalone runtime',

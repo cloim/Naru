@@ -25,6 +25,7 @@ pub mod security;
 pub mod server;
 pub mod ssh_gate;
 pub mod state;
+pub mod status_log;
 pub mod storage;
 pub mod terminal;
 pub mod tools;

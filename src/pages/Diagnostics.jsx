@@ -86,6 +86,7 @@ function Diagnostics() {
   const tabs = [
     ['graphs', t('진단 그래프')],
     ['engine', t('엔진 로그')],
+    ['status', t('상태 확인 기록')],
     ['kubernetes', t('Kubernetes 로그')],
     ['buildkit', t('빌드 엔진 로그')],
   ];
