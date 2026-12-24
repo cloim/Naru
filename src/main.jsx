@@ -96,6 +96,7 @@ import {
 import { Modal } from './components/Modal/Modal.jsx';
 import SelectControl from './components/SelectControl/SelectControl.tsx';
 import { api, downloadConfig, engineBinding, isRemoteEngine } from './api.js';
+import { steadyStatus } from './engine-status.js';
 import { cn, tw } from './tw.js';
 import './tailwind.css';
 import 'ag-grid-community/styles/ag-grid.css';
@@ -140,7 +141,12 @@ function Shell() {
     location = useLocation();
   // 서버 재시작이나 wsl.exe 지연으로 한 번 실패한 조회는 다시 시도해 상단바 경고가 깜빡이지 않게 한다.
   const status = useData('status', '/status', {
-      refetchInterval: (q) => (q.state.data?.pollSeconds || 5) * 1000,
+      queryFn: async () => steadyStatus(queryClient.getQueryData(['status']), await api('/status')),
+      // 응답을 확인하는 동안에는 갱신 주기를 길게 정했더라도 자주 묻는다.
+      refetchInterval: (q) => {
+        const { running, ready, checking, pollSeconds } = q.state.data || {};
+        return checking || (running && !ready) ? 3000 : (pollSeconds || 5) * 1000;
+      },
       retry: 2,
       retryDelay: 1500,
     }),
@@ -449,6 +455,19 @@ function Shell() {
                   {t('진행 보기')} <ChevronRight size={14} />
                 </span>
               </button>
+            )}
+            {status.data?.checking && (
+              <p
+                role="status"
+                className="flex items-center gap-2.5 border-b border-[#ecdcae] bg-[#fdf6e0] px-9.5 py-2.5 text-[12px] text-[#7a5a12] max-tablet:px-4"
+              >
+                <LoaderCircle
+                  size={15}
+                  aria-hidden="true"
+                  className="flex-none animate-spin [animation-duration:1.2s]"
+                />
+                {t('엔진 응답을 확인하고 있습니다. 마지막으로 확인한 목록을 표시합니다.')}
+              </p>
             )}
             {outcome && (
               <div

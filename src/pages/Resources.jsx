@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   useActions,
+  useOutdated,
   Button,
   IconButton,
   Badge,
@@ -91,9 +92,11 @@ function VolumeProjectRow({ data: g }) {
 
 function Resources({ kind }) {
   const locale = useLocale();
-  const { status, job, form, confirm, busy, notify } = useActions(),
+  const { status, job, form, confirm, busy: submitting, notify } = useActions(),
     qc = useQueryClient(),
-    data = useResource(kind);
+    data = useResource(kind),
+    outdated = useOutdated(data),
+    busy = submitting || outdated;
   const [search, setSearch] = useState(''),
     [inspect, setInspect] = useState(null),
     [collapsed, setCollapsed] = useState(readCollapsed),

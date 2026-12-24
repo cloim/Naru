@@ -50,6 +50,7 @@ import {
 } from 'lucide-react';
 import {
   useActions,
+  useOutdated,
   useData,
   Button,
   IconButton,
@@ -609,9 +610,11 @@ function PullImageModal({ isOpen, onClose, onSubmit, busy }) {
 
 function Images() {
   const locale = useLocale();
-  const { status, job, form, confirm, notify, busy } = useActions(),
+  const { status, job, form, confirm, notify, busy: submitting } = useActions(),
     qc = useQueryClient(),
-    data = useResource('images');
+    data = useResource('images'),
+    outdated = useOutdated(data),
+    busy = submitting || outdated;
   const [search, setSearch] = useState(''),
     [layerInspectImage, setLayerInspectImage] = useState(null),
     [pruneModalOpen, setPruneModalOpen] = useState(false),

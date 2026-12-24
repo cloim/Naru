@@ -161,6 +161,9 @@ export default {
   '연결을 확인해 주세요': 'Please check the connection',
   '다시 시도': 'Retry',
   'Naru 엔진이 꺼져 있습니다': 'Naru engine is stopped',
+  'Naru 엔진의 응답을 확인하는 중입니다': 'Waiting for the Naru engine to respond',
+  '엔진 응답을 확인하고 있습니다. 마지막으로 확인한 목록을 표시합니다.':
+    'Waiting for the engine to respond. Showing the last known list.',
   '이미 삭제된 컨테이너입니다. 목록을 갱신했습니다.':
     'The container was already removed. The list has been refreshed.',
   '상태 확인 기록': 'Status checks',

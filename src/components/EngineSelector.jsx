@@ -11,11 +11,9 @@ export function EngineSelector() {
   const binding = useData('engine-binding', '/engines', { queryFn: engineBinding });
   const { status, notify } = useActions();
   const [switching, setSwitching] = useState(false);
-  const stateLabel = status?.ready
-    ? t('연결됨')
-    : status?.error
-      ? t('연결 실패')
-      : t('연결 확인 중');
+  const connected = status?.ready && !status.checking,
+    failed = !status?.ready && status?.error;
+  const stateLabel = connected ? t('연결됨') : failed ? t('연결 실패') : t('연결 확인 중');
   return (
     <div className="relative mb-5 flex h-11 flex-none items-center rounded-[10px] bg-[#ffffff0d] transition-colors hover:bg-[#ffffff14]">
       <Tooltip content={stateLabel} side="right">
@@ -27,7 +25,7 @@ export function EngineSelector() {
         >
           <span
             aria-hidden="true"
-            className={`h-2 w-2 rounded-full ${status?.ready ? 'bg-[#6ccf8e] shadow-[0_0_0_3px_rgba(108,207,142,0.2)]' : status?.error ? 'bg-[#e7a69c]' : 'animate-pulse bg-[#a9bdb1]'}`}
+            className={`h-2 w-2 rounded-full ${connected ? 'bg-[#6ccf8e] shadow-[0_0_0_3px_rgba(108,207,142,0.2)]' : failed ? 'bg-[#e7a69c]' : 'animate-pulse bg-[#a9bdb1]'}`}
           />
         </span>
       </Tooltip>

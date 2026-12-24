@@ -47,6 +47,7 @@ import {
 } from 'lucide-react';
 import { api } from './api.js';
 import { cn, tw } from './tw.js';
+import { isOutdated } from './engine-status.js';
 import { Tooltip } from './components/Tooltip.jsx';
 export { Tooltip };
 export const DataGrid = lazy(() =>
@@ -486,9 +487,11 @@ export function RuntimeEmpty() {
         <img className="h-16 w-16 rotate-5" src="/brand/naru-mark.png?v=20261017c" alt="" />
       </div>
       <h2 className="mb-7 text-[34px] max-tablet:text-[28px]">
-        {status?.installed
-          ? t('Naru 엔진이 꺼져 있습니다')
-          : t('독립 런타임이 설치되지 않았습니다')}
+        {status?.running
+          ? t('Naru 엔진의 응답을 확인하는 중입니다')
+          : status?.installed
+            ? t('Naru 엔진이 꺼져 있습니다')
+            : t('독립 런타임이 설치되지 않았습니다')}
       </h2>
       <Button
         primary
@@ -509,6 +512,16 @@ export function useResource(kind) {
     enabled: !!status?.ready,
     refetchInterval: (status?.pollSeconds || 5) * 1000,
   });
+}
+
+// 창을 다시 연 직후의 오래된 목록과 응답이 확인되지 않은 엔진에는 새 작업을 맡기지 않는다.
+export function useOutdated(query) {
+  const { status } = useActions();
+  const unconfirmed = query.isFetching || query.isError;
+  return (
+    !!status?.checking ||
+    (!!query.data && unconfirmed && isOutdated(query.dataUpdatedAt, status?.pollSeconds))
+  );
 }
 
 // 갱신 때 같은 행을 그대로 이어 쓰도록 안정적인 행 키를 준다. 없으면 AG Grid가 행을 모두 새로 만들어 깜빡이고 스크롤이 초기화된다.

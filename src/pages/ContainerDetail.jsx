@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   useActions,
+  useOutdated,
   useData,
   Button,
   IconButton,
@@ -388,7 +389,6 @@ function ContainerDetail() {
   const navigate = useNavigate();
   const { id } = useParams(),
     { job, busy: submitting, notify, containerJobs } = useActions(),
-    busy = submitting || containerJobs?.has(id),
     qc = useQueryClient();
   const [searchParams] = useSearchParams();
   const [tab, setTab] = useState(
@@ -401,6 +401,8 @@ function ContainerDetail() {
     logPreRef = useRef(null);
   // CLI나 재시작 정책으로 바뀐 상태도 따라가도록 주기적으로 다시 읽는다.
   const detail = useData('inspect:' + id, `/containers/${id}/inspect`, { refetchInterval: 5000 });
+  const outdated = useOutdated(detail),
+    busy = submitting || outdated || containerJobs?.has(id);
   const inspect = Array.isArray(detail.data) ? detail.data[0] : detail.data;
   usePageTitle(inspect?.Name?.replace(/^\//, '') || id.slice(0, 12));
 

@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import {
   useActions,
+  useOutdated,
   useData,
   Button,
   IconButton,
@@ -384,9 +385,10 @@ function ProjectLogs({ name, onClose }) {
   );
 }
 
-function ProjectManage({ group, onClose, containers = [] }) {
+function ProjectManage({ group, onClose, containers = [], outdated }) {
   useLocale();
-  const { job, confirm, notify, busy } = useActions(),
+  const { job, confirm, notify, busy: submitting } = useActions(),
+    busy = submitting || outdated,
     qc = useQueryClient(),
     navigate = useNavigate();
   const name = group?.__group;
@@ -713,8 +715,10 @@ function ProjectManage({ group, onClose, containers = [] }) {
 
 function Containers() {
   const locale = useLocale();
-  const { status, job, form, confirm, notify, busy, containerJobs } = useActions(),
+  const { status, job, form, confirm, notify, busy: submitting, containerJobs } = useActions(),
     data = useResource('containers'),
+    outdated = useOutdated(data),
+    busy = submitting || outdated,
     qc = useQueryClient(),
     navigate = useNavigate();
   const [selectedIds, setSelectedIds] = useState(() => new Set());
@@ -1512,6 +1516,7 @@ function Containers() {
           group={manageGroup}
           onClose={() => setManageGroup(null)}
           containers={candidates}
+          outdated={outdated}
         />
       )}
       <CreateContainerModal
